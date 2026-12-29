@@ -1,8 +1,8 @@
 # Rencana: Kamen Rider Ryuki (PS1) → Nintendo Switch
 
-Status 29 Desember 2026: **0.1 sudah berjalan di Switch, 1.0 belum diuji di sana.** Log konsol 0.1: pertarungan
-60 fps; menu, judul, dan pilih karakter 36–50 fps; Final Vent Zolda sampai 11 fps karena GPU. Perbaikannya ada di 1.0
-dan baru diuji di PC di atas tiruan deko3d. Yang tersisa ada di bagian 9.
+Status 30 Desember 2026: **1.0 berjalan 60 fps di Switch, handheld, clock standar** (`testing_logs/run4`: menu, pilih
+karakter, pertarungan, Final Vent Zolda). Penurunan yang tersisa di log bertepatan dengan jeda loading. Perbaikan
+tampilan sesudahnya (judul, posisi kartu, teks bantuan) baru diuji di PC. Yang tersisa ada di bagian 9.
 
 ## 1. Tujuan
 
@@ -178,7 +178,8 @@ Setiap fase punya gerbang. Fase berikutnya tidak dimulai sebelum gerbangnya lolo
 ### Fase 3: Jalan di Switch
 - [x] Build `.nro`, hasilnya ke `output/switch/kamen-rider-ryuki-nx/`
 - [x] Uji di konsol: `testing_logs/run2/` dan `run3/` (versi 0.1)
-- [ ] Uji ulang 1.0 di konsol: menu, pilih karakter, ledakan, Final Vent dan Advent Zolda
+- [x] Uji ulang 1.0 di konsol: menu, pilih karakter, ledakan, Final Vent dan Advent Zolda (`run4`)
+- [ ] Lihat di konsol: judul, posisi kartu, dan teks bantuan pilih karakter setelah diperbaiki
 
 **Gerbang:** pertarungan berjalan di Switch dengan tekstur asli, 60 fps di clock standar. Anggarannya sekitar 17 juta
 siklus CPU per frame. Kalau tidak cukup: idle-skip, lalu pindahkan perekaman perintah GPU ke core lain.
@@ -252,9 +253,9 @@ Sudah diputuskan pemilik: bahasa English bawaan dan bisa dipilih di Settings, re
 clock bawaan tanpa overclock pada 1080p, semua layar 16:9, musik menu utama dari
 `assets/main-menu.mp3` diputar berulang (keputusan 29 Desember 2026, sebelumnya tanpa musik).
 
-Hanya bisa dijawab di konsol dengan 1.0. Simpan log ke `testing_logs/run4/`:
+Hanya bisa dijawab di konsol dengan 1.0. Simpan log ke `testing_logs/run5/`:
 
-1. Suara tidak lagi pecah dan fps stabil di menu, pilih karakter, ledakan, dan Final Vent Zolda.
+1. Animasi judul, posisi kartu saat ledakan dan Final Vent, serta teks bantuan di pilih karakter.
 2. Fps pertarungan 2 pemain pada 1080p, handheld dan docked. Nyalakan **Show FPS** di Settings.
 3. Dua Joy-Con miring, termasuk melepas dan menyambung lagi saat bermain.
 4. Update dari GitHub Release asli.

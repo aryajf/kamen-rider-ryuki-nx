@@ -4,8 +4,8 @@ Static recompilation PS1 *Kamen Rider Ryuki* (SLPS-03495, NTSC-J) ke Switch `.nr
 Framework: [mstan/psxrecomp](https://github.com/mstan/psxrecomp) commit `379565a6` + patch di `patches/`.
 Pengguna berbahasa Indonesia; jawab dalam bahasa Indonesia.
 
-**Status: 0.1 sudah berjalan di Switch (`testing_logs/run2`, `run3`); 1.0 memperbaiki temuannya tetapi belum diuji di
-Switch.** Urutan kerja, sisa pekerjaan, dan fakta disc ada di `PLAN.md`. Perbarui centang dan bagian ini setiap kali sebuah fase selesai.
+**Status: 1.0 berjalan 60 fps di Switch, handheld, clock standar (`testing_logs/run4`: menu, pertarungan, Final Vent
+Zolda). Perbaikan tampilan sesudah run4 baru diuji di PC.** Urutan kerja, sisa pekerjaan, dan fakta disc ada di `PLAN.md`. Perbarui centang dan bagian ini setiap kali sebuah fase selesai.
 
 ## Target yang tidak boleh dikorbankan
 - 60 fps di clock standar (CPU 1020 MHz, GPU 307 MHz handheld / 768 MHz docked), tanpa CPU boost
@@ -55,6 +55,9 @@ Alamat, idle-skip, multitap, dan hook 60 Hz di sana khusus Bishi. Jangan disalin
   dan `gpu_hd_textures.cpp`, tetapi hanya renderer OpenGL yang menampilkannya
 - Alfa tekstur HD: 0 kosong, 255 padat walau primitifnya semi-transparan, 127 = texel semi-transparan. Di primitif
   opaque, 127 harus digambar padat (`switch/deko3d/hd.frag`)
+- `src/krr_ws.c`: HUD pertarungan dan layar judul punya titik tetap, jangan dikembalikan ke pengelompokan (kartu dan
+  logo jadi berpindah). HUD dikenali dari bingkai bar nyawa 224x16. Lihat isinya dengan `KRR_WS_LOG=3`
+- Poligon aditif bertekstur HD: warna pengali gelap berarti memudar, bukan hitam (`hd.frag`, `key.z == 2`)
 - Getar: permainan memakai protokol lama SCPH-1150 (byte `40 01` di poll 0x42), bukan DualShock. Opsi VIBRATION
   tersimpan di `0x80193218` (0 = ON). Kekuatannya dari `krr_ui_vibration()`
 - Resolusi dinamis (`scale_auto`, `scale_predict` di `gpu_dk_renderer.c`) memakai waktu GPU terukur, turun paling

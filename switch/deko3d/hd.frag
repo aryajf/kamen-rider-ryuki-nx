@@ -83,9 +83,21 @@ void main() {
     if (u.key.x == 1 && stp == 1) discard;
     if (u.key.x == 2 && stp == 0) discard;
     vec3 rgb = c.rgb;
-    if (v_mode.y == 0) rgb = clamp(rgb * v_col.rgb * 2.0, 0.0, 1.0);
+    /* Poligon aditif: di PS1 warna pengali 0 berarti tidak terlihat, bukan hitam.
+     * Teksel padat paket ini tidak aditif, jadi gelapnya dijadikan tembus pandang
+     * (teks bantuan di pilih karakter memudar masuk dan keluar dengan cara ini). */
+    float fade = 1.0;
+    if (v_mode.y == 0) {
+        vec3 tint = v_col.rgb * 2.0;
+        if (u.key.z == 2) {
+            fade = min(max(tint.r, max(tint.g, tint.b)), 1.0);
+            if (fade < 0.004) discard;
+            tint /= fade;
+        }
+        rgb = clamp(rgb * tint, 0.0, 1.0);
+    }
     /* Paket ini menandai teksel campur dengan alpha 127. Di poligon padat teksel
      * itu tetap padat, jadi hanya di bawahnya alpha berarti tepi yang halus. */
-    if (u.key.z != 0) frag = vec4(rgb, u.key.x == 0 ? min(c.a * 2.05, 1.0) : c.a);
+    if (u.key.z != 0) frag = vec4(rgb, u.key.x == 0 ? min(c.a * 2.05, 1.0) : c.a * fade);
     else frag = vec4(rgb, (stp == 1 || u.key.y == 1) ? 1.0 : 0.0);
 }

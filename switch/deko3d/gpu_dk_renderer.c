@@ -1166,7 +1166,7 @@ static void flush_tex_batch(void)
         bind_vertices(sizeof(TexVert));
         bind_texture(IMG_RAW, 0);
         if (hd >= 0) bind_hd(hd);
-        if (hd >= 0) u.key[2] = smooth && !pass;
+        if (hd >= 0) u.key[2] = smooth && !pass ? (semi == 1 ? 2 : 1) : 0;     /* 2: see hd.frag */
         bind_blend(pass ? semi + 1 : smooth ? 5 : 0);
         bind_colour_write(!pass || semi >= 0);
         bind_mask(s_tb_check, pass ? 1 : s_tb_mask);

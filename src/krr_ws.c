@@ -5,6 +5,8 @@
  * - 2D yang digambar di antara poligon 3D (percikan, bayangan) ikut dunia 3D.
  * - 2D lain (HUD, teks, menu): yang bersentuhan atau sebaris disatukan, lalu
  *   tiap kelompok dirampingkan terhadap tengahnya sendiri.
+ * - HUD pertarungan dan layar judul titiknya tetap, tidak ikut kelompok: kartu
+ *   yang terbang atau tokoh yang masuk pernah membuat benda di dekatnya pindah.
  * - Yang membentang dari tepi ke tepi (latar, bilah, fade) tetap selebar layar.
  * - Deretan ubin yang melewati tepi (pita berjalan) dirampingkan terhadap tengah
  *   layar, lalu polanya diulang di kedua ujung sampai menutup layar. */
@@ -36,8 +38,8 @@ static int is_sxy(uint32_t w)
 }
 
 /* ---- satu daftar gambar ---- */
-enum { K_3D, K_2D, K_FULL, K_ROLL };
-typedef struct { uint32_t src; short x0, y0, x1, y1, root, lo, hi, period; uint8_t kind, op; uint32_t look; float pivot; } Prim;
+enum { K_3D, K_2D, K_FULL, K_ROLL, K_PIN };
+typedef struct { uint32_t src; short x0, y0, x1, y1, root, lo, hi, period; uint8_t kind, op; uint32_t look, tint; float pivot; } Prim;
 #define PRIMS 2048
 static Prim s_p[PRIMS];
 static int s_n, s_at, s_log = -1, s_width;
@@ -64,7 +66,7 @@ static void add(const uint32_t *w, int op, uint32_t src)
     Prim *p = &s_p[s_n++];
     int nv = 2, step = 1, hit = 0;
     p->src = src; p->op = (uint8_t)op; p->root = (short)(s_n - 1); p->kind = K_2D; p->period = 0;
-    p->look = op & 4 ? w[2] : w[0];
+    p->look = op & 4 ? w[2] : w[0]; p->tint = w[0] & 0xFFFFFF;
     if (op >= 0x60) {
         int k = op >> 3 & 3;
         uint32_t size = w[op & 4 ? 3 : 2];
@@ -135,6 +137,54 @@ static void rows(int first, int width)
     }
 }
 
+/* ---- HUD pertarungan ----
+ * Selalu diawali bingkai bar nyawa, digambar sesudah semua 3D dan ledakan. */
+static int hud_start(void)
+{
+    for (int i = 0; i < s_n; ++i) {
+        const Prim *p = &s_p[i];
+        if ((p->op & 0xFC) == 0x64 && p->x1 - p->x0 == 224 && p->y1 - p->y0 == 16 && p->y0 < 40) return i;
+    }
+    return -1;
+}
+#define SIDE 40.0f          /* titik tetap kartu dan nama kartunya, dari tepi layar */
+static uint32_t s_card[64];
+static unsigned s_cards;
+static int card(const Prim *p)
+{
+    for (int i = 0; i < 64; ++i) if (s_card[i] == p->look) return 1;
+    if ((p->op & 0xFC) != 0x64 || p->x1 - p->x0 != 32 || p->y1 - p->y0 != 48) return 0;
+    s_card[s_cards++ % 64] = p->look;
+    return 1;
+}
+static void hud(int first, int width)
+{
+    for (int i = first; i < s_n; ++i) {
+        Prim *p = &s_p[i];
+        int w = p->x1 - p->x0, h = p->y1 - p->y0, edge = p->x0 <= 0 || p->x1 >= width;
+        p->kind = K_2D;
+        p->pivot = (float)width * 0.5f;
+        if (w <= 0 || h <= 0 || (p->x0 <= 2 && p->x1 >= width - 2) || (edge && w >= width / 2 - 2 && h <= 8)) p->kind = K_FULL;
+        else if (((p->op & 4) && card(p)) || (p->y0 >= 214 && h <= 8))
+            p->pivot = p->x0 + p->x1 < width ? SIDE : (float)width - SIDE;
+    }
+}
+
+/* ---- layar judul ----
+ * Logo, kedua tokoh, hak cipta, dan PRESS START: semuanya terhadap tengah. */
+static void title(int width)
+{
+    int on = 0;
+    for (int i = 0; i < s_n && !on; ++i) on = s_p[i].look == 0x7A000000u && s_p[i].x1 - s_p[i].x0 == 255 && s_p[i].y1 - s_p[i].y0 == 232;
+    for (int i = 0; on && i < s_n; ++i) {
+        Prim *p = &s_p[i];
+        uint32_t clut = p->look >> 16;
+        if (!(p->op & 4) || !(clut == 0x7A00 || clut == 0x7AC0 || clut == 0x7B40 || clut == 0x7A40 || p->look == 0x78C0A000u ||
+                              (clut == 0x7900 && p->y0 >= 290 && p->y1 <= 318))) continue;
+        p->kind = K_PIN; p->pivot = (float)width * 0.5f;
+    }
+}
+
 static void group(int first, int width)
 {
     for (int i = first; i < s_n; ++i) {
@@ -194,16 +244,21 @@ void krr_ws_list(uint32_t addr, int width, int height)
         if (head & 0x800000) break;
         addr = 0x80000000u | (head & 0x1FFFFC);
     }
-    int last = -1;
-    for (int i = 0; i < s_n; ++i) if (s_p[i].kind == K_3D) last = i;
+    int last = -1, bars = hud_start();
+    if (bars >= 0) last = bars - 1;
+    else for (int i = 0; i < s_n; ++i) if (s_p[i].kind == K_3D) last = i;
     for (int i = 0; i <= last; ++i) {
         int full = s_p[i].kind == K_2D && s_p[i].x0 <= 2 && s_p[i].x1 >= width - 2;
         s_p[i].kind = full ? K_FULL : K_3D;
         s_p[i].pivot = (float)width * 0.5f;
     }
     s_width = width;
-    rows(last + 1, width);
-    group(last + 1, width);
+    if (bars >= 0) hud(bars, width);
+    else {
+        if (last < 0) title(width);
+        rows(last + 1, width);
+        group(last + 1, width);
+    }
     /* Logo BANDAI: satu gambar selayar penuh dengan latar hitam di dalamnya. */
     if (last < 0 && s_n && s_n <= 6 && krr_hd_shown(KRR_HD_LOGO)) {
         int all = 1;
@@ -211,11 +266,11 @@ void krr_ws_list(uint32_t addr, int width, int height)
         for (int i = 0; all && i < s_n; ++i) { s_p[i].kind = K_2D; s_p[i].pivot = (float)width * 0.5f; }
     }
     if (s_log < 0) s_log = getenv("KRR_WS_LOG") ? atoi(getenv("KRR_WS_LOG")) : 0;
-    if (s_log > 0 && !(s_now % 128)) {
+    if (s_log > 2 || (s_log > 0 && !(s_now % 128))) {
         fprintf(stderr, "[ws] daftar %d primitif, 3D terakhir %d, lebar %d\n", s_n, last, width);
         for (int i = s_log > 1 ? 0 : last + 1; i < s_n; ++i)
-            fprintf(stderr, "[ws]  %06x %02x %d,%d-%d,%d jenis %d kelompok %d tengah %.1f ulang %d\n", s_p[i].src, s_p[i].op, s_p[i].x0, s_p[i].y0,
-                    s_p[i].x1, s_p[i].y1, s_p[i].kind, i > last ? root(i) : -1, (double)s_p[i].pivot, s_p[i].period);
+            fprintf(stderr, "[ws]  %06x %02x %d,%d-%d,%d jenis %d kelompok %d tengah %.1f ulang %d rupa %08x warna %06x\n", s_p[i].src, s_p[i].op, s_p[i].x0, s_p[i].y0,
+                    s_p[i].x1, s_p[i].y1, s_p[i].kind, i > last ? root(i) : -1, (double)s_p[i].pivot, s_p[i].period, s_p[i].look, s_p[i].tint);
     }
 }
 

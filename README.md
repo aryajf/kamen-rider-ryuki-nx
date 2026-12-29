@@ -2,8 +2,8 @@
 
 Port by **Javscode**. Static recompilation game PS1 *Kamen Rider Ryuki* (Jepang, SLPS-03495) untuk Nintendo Switch.
 
-> **Status: 1.0.** Versi 0.1 sudah berjalan di Switch: pertarungan 60 fps, tetapi menu dan Final Vent masih turun.
-> 1.0 memperbaikinya dan baru diuji di PC, jadi 60 fps di semua layar belum terbukti. Lihat [PLAN.md](PLAN.md).
+> **Status: 1.0.** Di Switch handheld dengan clock standar, menu dan pertarungan yang diuji berjalan 60 fps.
+> Mode docked, 2 pemain, dan sisa mode belum diuji di konsol. Lihat [PLAN.md](PLAN.md).
 
 > **Untuk pemakaian pribadi.** Repo ini tidak berisi disc atau tekstur. File `.nro` hasil build memuat kode yang
 > diterjemahkan dari disc, jadi jangan dibagikan dan biarkan repo tetap **private**.
