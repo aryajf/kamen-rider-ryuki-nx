@@ -1,0 +1,48 @@
+{
+  "format_version": 1,
+  "game": {
+    "name": "Kamen Rider Ryuuki",
+    "id": "SLPS-03495",
+    "boot_exe": "SLPS_034.95"
+  },
+  "marketing": {
+    "description": "",
+    "publisher": "",
+    "year": "",
+    "region": "",
+    "players": 2
+  },
+  "rom_identity": {
+    "cue_name": "Kamen Rider Ryuuki (Japan).cue",
+    "bin_name": "Kamen Rider Ryuuki (Japan).bin",
+    "track_counts": [
+      1
+    ],
+    "require_cue": true,
+    "data_track": {
+      "size": 169943760,
+      "md5": "6e26cd02c80aeacf1b270619cf90c6ba",
+      "sha1": "0c062df9be0bc9147027cbac4fce27347546db03",
+      "crc32": "97cc32b2"
+    },
+    "disc_fp": "74f37f97f2c7e0d41499fd684ed609709cd65cae48ec8ae73941b554ab3b3a59"
+  },
+  "exe": {
+    "load_address": "0x80010000",
+    "entry_pc": "0x80044E8C",
+    "text_size": "0x00065000",
+    "stack_base": "0x801FFFF0"
+  },
+  "seeds": {
+    "count": 894,
+    "source": "boot_exe_jal"
+  },
+  "warnings": [
+    "cue has only 1 TRACK \u2014 Track-01-only dumps fail multi-track netplay/catalog gates; prefer a full Redump cue."
+  ],
+  "notes": [
+    "entry_pc/load_address/text_size/stack_base taken from PS-X EXE header.",
+    "seeds are first-pass boot-EXE JAL targets (+ entry); expect to grow as overlays / runtime paths are discovered.",
+    "required_disc_fp is psxrecomp-toc-v1 (matches runtime DiscIdentity)."
+  ]
+}

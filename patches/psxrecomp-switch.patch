@@ -1,0 +1,1525 @@
+--- a/runtime/include/iso_reader.h
++++ b/runtime/include/iso_reader.h
+@@ -73,6 +73,12 @@
+     uint32_t      start_lba;     // disc sector of this file's first stored sector
+     uint32_t      sector_count;  // sectors stored in this file
+     bool          raw;           // 2352-byte raw sectors (BIN) vs 2048 (ISO)
++    // Raw-sector read-ahead: ra_count sectors from file sector ra_first. A
++    // seek drops the stream buffer, so without it every sector is a separate
++    // host read (one IPC per sector on Switch, where FMV streaming showed it).
++    std::vector<uint8_t> ra_buf;
++    uint32_t      ra_first = 0;
++    uint32_t      ra_count = 0;
+ };
+ 
+ /**
+--- a/runtime/src/boot_state.c
++++ b/runtime/src/boot_state.c
+@@ -945,6 +945,7 @@
+                  (unsigned)h.magic, (unsigned)BOOT_STATE_MAGIC);
+         boot_state_append_reason(reason, reason_cap, part);
+     }
++    if (getenv("KRR_STATE_ANY")) h.reserved = boot_state_layout_cookie();   /* tests across rebuilds */
+     if (h.reserved != boot_state_layout_cookie()) {
+         if ((h.reserved ^ BOOT_STATE_RAM_8MB_COOKIE) == boot_state_layout_cookie()) {
+             snprintf(part, sizeof(part), "main_ram=%uMiB(want %uMiB)",
+--- a/runtime/src/cdrom.c
++++ b/runtime/src/cdrom.c
+@@ -3032,8 +3032,11 @@
+ uint32_t cdrom_cycles_to_irq(uint32_t i_mask) {
+     if (!(i_mask & (1u << 2))) return 0xFFFFFFFFu;   /* IRQ_CDROM masked */
+     uint32_t best = 0xFFFFFFFFu;
+-    /* Armed response awaiting presentation (raises bit2 at present_due). */
+-    if (cdrom_irq_mask_matches_reason(irq_enable, irq_flag)) {
++    /* Armed response awaiting presentation (raises bit2 at present_due). One
++     * already presented raises nothing more until the guest acknowledges it;
++     * counting it as due made every device catch-up step one cycle at a time. */
++    if (cdrom_irq_mask_matches_reason(irq_enable, irq_flag) &&
++        (!cdrom_intc_request_latched || cdrom_intc_latched_generation != cdrom_irq_generation)) {
+         int rem = irq_present_rem_cycles();
+         uint32_t d = rem > 0 ? (uint32_t)rem : 0u;
+         if (d < best) best = d;
+--- a/runtime/src/debug_server.c
++++ b/runtime/src/debug_server.c
+@@ -101,6 +101,10 @@
+ #else
+ #  include <sys/socket.h>
+ #  include <netinet/in.h>
++#  include <arpa/inet.h>    /* htonl/htons: not via netinet/in.h on newlib (Switch) */
++#  ifndef INADDR_LOOPBACK
++#    define INADDR_LOOPBACK 0x7f000001u
++#  endif
+ #  include <sys/time.h>     /* struct timeval — socket send/recv timeouts */
+ #  include <unistd.h>
+ #  include <fcntl.h>
+--- a/runtime/src/dirty_ram_interp.c
++++ b/runtime/src/dirty_ram_interp.c
+@@ -2980,6 +2980,27 @@
+     return 1;
+ }
+ 
++/* Compiled code ends every call, return and jump between functions by naming
++ * the next PC. Follow those from here while they stay in the compiled game and
++ * nothing special is pending, instead of through the BIOS trampoline and this
++ * whole function each time. Anything else goes back to the trampoline. */
++static void krr_chain(CPUState *cpu, uint32_t stop_addr) {
++    extern int krr_game_step(CPUState *cpu, uint32_t addr);   /* generated, tools/fast_path.sh */
++    extern int psx_overlay_dispatch(CPUState *cpu, uint32_t addr);
++    extern uint32_t g_psx_mod_guest_functions;
++    extern int g_psx_call_bail;
++    uint32_t pc;
++    while ((pc = cpu->pc) != 0u && pc != stop_addr && !g_rfe_escape_pending && !g_psx_call_bail &&
++           pc - 0x80010000u < 0x100000u && !g_psx_mod_guest_functions) {
++        if (pc < 0x80088000u) {
++            if (!krr_game_step(cpu, pc)) return;
++        } else {
++            cpu->pc = 0u;
++            if (!psx_overlay_dispatch(cpu, pc)) { cpu->pc = pc; return; }
++        }
++    }
++}
++
+ static int dirty_ram_dispatch_inner(CPUState* cpu, uint32_t addr, uint32_t stop_addr) {
+     /* phys = CODE identity (segment-stripped PC: compiled-body and overlay
+      * lookups, per-PC telemetry). ram_phys = BYTE identity (the live-geometry
+@@ -3023,6 +3044,7 @@
+             int prev_phase = g_exec_phase;
+             g_exec_phase = 3;
+             int _gc = psx_dispatch_game_compiled(cpu, addr);
++            if (_gc) krr_chain(cpu, stop_addr);
+             g_exec_phase = prev_phase;
+             ls_func_exit(addr, cpu, _gc);
+             g_mixed_depth--;
+@@ -3061,6 +3083,7 @@
+         int previous_phase = g_exec_phase;
+         g_exec_phase = 3;
+         int handled = !forced && psx_overlay_dispatch(cpu, addr);
++        if (handled) krr_chain(cpu, stop_addr);
+         g_exec_phase = previous_phase;
+         if (handled) return 1;
+     }
+@@ -3184,7 +3207,7 @@
+          * no offline join. See DirtyRamPcEntry. */
+         extern uint32_t psx_overlay_resident_crc_at(uint32_t phys, int *valid);
+         int occ_ok = 0;
+-        pc_entry->occ_crc = psx_overlay_resident_crc_at(phys, &occ_ok);
++        if (phys >= 0x10000u) pc_entry->occ_crc = psx_overlay_resident_crc_at(phys, &occ_ok);   /* no overlay in the kernel */
+         pc_entry->occ_ok = (uint8_t)occ_ok;
+         pc_entry->last_ext_ra = cpu->gpr[31];
+     }
+--- a/runtime/src/dma.c
++++ b/runtime/src/dma.c
+@@ -12,6 +12,9 @@
+  * Reference: nocash PSX specs, DuckStation src/core/dma.cpp
+  */
+ 
++#ifdef KRR_DEKO3D
++#include "krr_ws.h"      /* per-primitive 16:9 correction, done in the renderer */
++#endif
+ #include "dma.h"
+ #include "cdrom.h"
+ #include "crash_trace.h"
+@@ -591,6 +594,17 @@
+     complete_transfer(3);
+ }
+ 
++/* A DMA word into plain data RAM: no watched code there (krr_fast.h), so only
++ * the store count of psx_write_word matters. */
++static inline void dma_store_word(uint32_t addr, uint32_t val) {
++    extern uint8_t *g_psx_ram;
++    extern uint64_t g_guest_store_count;
++    if (addr + 4u <= psx_ram_live_bytes() && (addr >= 0xA8000u || addr - 0x75000u < 0x13000u)) {
++        g_guest_store_count++;
++        memcpy(g_psx_ram + addr, &val, 4);
++    } else psx_write_word(addr, val);
++}
++
+ static void advance_mdec_channel(int ch, uint32_t cycles) {
+     DMAAsyncChannel *a = &mdec_async[ch];
+     if (!a->active) return;
+@@ -664,7 +678,7 @@
+             } else {
+                 if (!mdec_dma_read_ready()) break;
+                 g_dma_cur_madr = addr;
+-                psx_write_word(addr, mdec_dma_read_word());
++                dma_store_word(addr, mdec_dma_read_word());
+             }
+ 
+             addr = DMA_RAM_ADDR((addr + addr_step));
+@@ -802,6 +816,13 @@
+      * packets to GP0. The event-driven walker below performs every guest-visible
+      * header and payload read at its consumption boundary. */
+     gpu_ws_prepass_linked_list(start_addr);
++#ifdef KRR_DEKO3D
++    {
++        GpuDisplayInfo di;
++        gpu_get_display_info(&di);
++        krr_ws_list(start_addr, (int)di.width, (int)di.height);
++    }
++#endif
+     dma_gpu_ll_start(&gpu_linked_list, start_addr, 0x40000u);
+     gpu_timeline_note(GTL_LL_START, start_addr, 0);
+     event_ring_record_aux(EV_DMA_SCHED, 2u, channels[2].chcr);
+@@ -826,6 +847,7 @@
+ static DMAGpuHoldEntry s_hold_ring[DMA_GPU_HOLD_RING_CAP];
+ static DMAGpuHoldStats s_hold_stats;
+ 
++static uint32_t dma_event_window(void);
+ static uint64_t hold_host_ticks(void) {
+ #ifdef _WIN32
+     LARGE_INTEGER c; QueryPerformanceCounter(&c); return (uint64_t)c.QuadPart;
+@@ -853,7 +875,10 @@
+     while (gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) &&
+            channel_enabled(2)) {
+         const uint32_t moved = gpu_linked_list.total_words;
+-        psx_advance_cycles(dma_gpu_ll_cycles_to_event(&gpu_linked_list));
++        /* The event window holds here too: the CPU can't look before the end. */
++        uint32_t d = dma_gpu_ll_cycles_to_event(&gpu_linked_list);
++        if (d < dma_event_window()) d = dma_event_window();
++        psx_advance_cycles(d);
+         psx_devices_service_to_now();
+         steps++;
+         if (gpu_linked_list.active && gpu_linked_list.total_words == moved) break;
+@@ -928,6 +953,16 @@
+         int32_t  addr_step = step ? -4 : 4;
+ 
+         for (uint32_t i = 0; i < total_words; i++) {
++            if (!step) {
++                extern uint8_t *g_psx_ram;
++                extern uint32_t gpu_upload_words(const uint8_t *src, uint32_t words);
++                uint32_t room = (psx_ram_live_bytes() - addr) / 4u;
++                uint32_t n = total_words - i < room ? total_words - i : room;
++                n = n ? gpu_upload_words(g_psx_ram + addr, n) : 0u;
++                i += n;
++                addr = DMA_RAM_ADDR(addr + n * 4u);
++                if (i == total_words) break;
++            }
+             uint32_t word = psx_read_word(addr);
+             gpu_set_gp0_source(addr);
+             gpu_write_gp0(word);
+@@ -1180,6 +1215,42 @@
+     return best;
+ }
+ 
++/* DMA event window (PSX_DMA_EVENT_WINDOW, guest cycles; default 1 = every
++ * word is its own deadline, the faithful timeline). MDEC, CD-ROM and GPU
++ * linked-list DMA cost 1-14 cycles per word, so a transfer otherwise makes the
++ * scheduler service every device once per word: ~38K services per 320x240
++ * video frame, one per display-list word. A slow host (Switch A57) can't keep
++ * up. With a window of N, a busy channel's next deadline is stretched to at
++ * most N cycles (never past the end of its transfer) and the advance functions
++ * move every word due in that span in one call. Other devices' events still
++ * bound each step, and guest MMIO still catches DMA up exactly
++ * (psx_devices_mmio_sync); only plain-RAM polling of a destination buffer can
++ * see words land up to N cycles late. */
++static uint32_t dma_event_window(void) {
++    static uint32_t window = 0;
++    if (window == 0) {
++        const char *e = getenv("PSX_DMA_EVENT_WINDOW");
++        long v = e ? strtol(e, NULL, 10) : 1;
++        window = v > 1 ? (uint32_t)(v > 65536 ? 65536 : v) : 1u;
++        if (window > 1u)
++            fprintf(stderr, "psxrecomp: DMA event window %u cycles "
++                            "(PSX_DMA_EVENT_WINDOW)\n", window);
++    }
++    return window;
++}
++
++/* Stretch a channel's next deadline d to the window, capped at the cycles it
++ * needs to finish `words` more words at cpw cycles each (accum already paid). */
++static uint32_t dma_windowed(uint32_t d, uint32_t words, uint32_t cpw,
++                             uint32_t accum) {
++    uint32_t window = dma_event_window();
++    if (window <= d) return d;
++    uint64_t left = (uint64_t)words * cpw;
++    left = left > accum ? left - accum : 1u;
++    if (left < window) window = (uint32_t)left;
++    return window > d ? window : d;
++}
++
+ uint32_t dma_cycles_to_internal_event(void) {
+     uint32_t best = 0xFFFFFFFFu;
+ 
+@@ -1201,6 +1272,7 @@
+         uint32_t cpw = ch == 0 ? DMA_MDEC_IN_CYCLES_PER_WORD
+                                : DMA_MDEC_OUT_CYCLES_PER_WORD;
+         uint32_t d = a->cycles_accum < cpw ? cpw - a->cycles_accum : 1u;
++        d = dma_windowed(d, a->remaining_words, cpw, a->cycles_accum);
+         if (d < best) best = d;
+     }
+ 
+@@ -1215,13 +1287,19 @@
+             uint32_t d = cdrom_async.cycles_accum < DMA_CDROM_CYCLES_PER_WORD
+                        ? DMA_CDROM_CYCLES_PER_WORD - cdrom_async.cycles_accum
+                        : 1u;
++            d = dma_windowed(d, cdrom_async.remaining_words,
++                             DMA_CDROM_CYCLES_PER_WORD, cdrom_async.cycles_accum);
+             if (d < best) best = d;
+         }
+     }
+ 
+     if (gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) &&
+         channel_enabled(2)) {
++        /* The list's length isn't known ahead, so its end (and IRQ) can land
++         * up to one window late. */
+         uint32_t d = dma_gpu_ll_cycles_to_event(&gpu_linked_list);
++        uint32_t window = dma_event_window();
++        if (window > d) d = window;
+         if (d < best) best = d;
+     }
+ 
+--- a/runtime/src/frame_pacing.c
++++ b/runtime/src/frame_pacing.c
+@@ -4,6 +4,8 @@
+  */
+ #include "frame_pacing.h"
+ 
++#include <stdlib.h>
++
+ /* FRAME_PACING_PURE_ONLY: tests compile only the SDL-free decision
+  * function (tests/test_frame_pacing.c includes this file directly). */
+ #ifndef FRAME_PACING_PURE_ONLY
+@@ -43,7 +45,19 @@
+  * sub-realtime workload into an unbounded catch-up burst. */
+ #define FRAME_PACER_CATCHUP_MAX_PERIODS 12u
+ 
++double g_frame_pacer_late_ms;      /* debt after the last wait; a renderer that waits
++                                   * for the screen skips pictures to repay it */
++
+ void frame_pacer_wait(FramePacer *p, double period_ms) {
++    /* Throughput benchmarks (PSX_PERF_UNCAPPED=1, with PSX_VSYNC=0): no host
++     * pacing at all, so guest frames per wall second measure emulation cost.
++     * Guest cycle accounting is untouched. */
++    static int uncapped = -1;
++    if (uncapped < 0) {
++        const char *e = getenv("PSX_PERF_UNCAPPED");
++        uncapped = e && e[0] == '1';
++    }
++    if (uncapped) return;
+     uint64_t freq = SDL_GetPerformanceFrequency();
+     uint64_t period = (uint64_t)((double)freq * (period_ms / 1000.0));
+     uint64_t now = SDL_GetPerformanceCounter();
+@@ -53,15 +67,20 @@
+         /* First frame, or sustained slowness beyond the catch-up window:
+          * re-anchor (forgive the debt). */
+         p->next_deadline = now + period;
++        g_frame_pacer_late_ms = 0.0;
+         return;
+     }
+     if (now >= p->next_deadline) {
+         /* In debt from a recent stall: run this frame unpaced and advance
+          * the deadline, repaying one period of debt per fast frame. */
+-        p->next_deadline += period;
++        g_frame_pacer_late_ms = (double)(now - p->next_deadline) * 1000.0 / (double)freq;
++        /* 0.2 % is forgiven: a screen slightly slower than its nominal rate is
++         * no stall, and the audio bridge corrects more than that. */
++        p->next_deadline += period + period / 500u;
+         return;
+     }
+ 
++    g_frame_pacer_late_ms = 0.0;
+     for (;;) {
+         now = SDL_GetPerformanceCounter();     /* ONE read per iteration */
+         uint32_t ms = frame_pacing_sleep_ms(now, p->next_deadline, freq, period);
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -1475,6 +1475,9 @@
+ int gpu_ws_local_view_only(void) { return ws_local_view_only; }
+ 
+ int psx_ws_x_margin(void) {
++#ifdef KRR_DEKO3D
++    return 56;   /* krr_ws: a 3/4 squash shows 53.3 of 320 more on each side */
++#endif
+     if (ws_local_view_only && !ws_local_view_scope) return 0;
+     if (ws_margin_override >= 0) return ws_margin_override;
+     /* Native-wide: widen the world-space draw cull by the per-side reveal
+@@ -3420,7 +3423,11 @@
+ static uint32_t s_d24_prev_disp_h = 0;  /* last GP1(07h) band height */
+ static void depth24_note_upload(uint32_t x, uint32_t w);
+ 
++/* Moves with every VRAM write the 24-bit display can show. */
++uint32_t krr_vram_epoch = 1;
++
+ static void gp0_commit_cpu_to_vram(void) {
++    krr_vram_epoch++;
+     for (uint32_t row = 0; row < vram_write_h; row++)
+         for (uint32_t col = 0; col < vram_write_w; col++)
+             vram_write_pixels[row * vram_write_w + col] =
+@@ -4378,6 +4385,11 @@
+     if (valid > count)
+         valid = count;
+ 
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++    const uint8_t *p = (const uint8_t *)row + base_byte_x;
++    for (x = 0; x < valid; x++, p += 3)
++        out[x] = 0xFF000000u | ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
++#else
+     for (x = 0; x < valid; x++) {
+         uint32_t byte_x = base_byte_x + x * 3u;
+         uint32_t bx1 = byte_x + 1u;
+@@ -4390,6 +4402,7 @@
+         uint8_t b = (bx2 & 1u) ? (uint8_t)(hw2 >> 8) : (uint8_t)hw2;
+         out[x] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+     }
++#endif
+     for (; x < count; x++)
+         out[x] = 0xFF000000u;
+ }
+@@ -4928,10 +4941,24 @@
+     }
+ }
+ 
++#ifdef KRR_DEKO3D
++#include "krr_ws.h"      /* per-primitive 16:9 correction, done in the renderer */
++#endif
++static inline void krr_ws_bounds(int32_t *lo, int32_t *hi) {
++#ifdef KRR_DEKO3D
++    if (krr_ws_a == 1.0f) return;
++    *lo = (int32_t)((float)*lo * krr_ws_a + krr_ws_b) - 1;
++    *hi = (int32_t)((float)*hi * krr_ws_a + krr_ws_b) + 1;
++#else
++    (void)lo; (void)hi;
++#endif
++}
++
+ static inline int draw_area_out_point(int32_t x, int32_t y) {
+-    int32_t left, right;
++    int32_t left, right, x1 = x;
++    krr_ws_bounds(&x, &x1);
+     draw_area_host_x_bounds(&left, &right);
+-    return x < left || x > right
++    return x1 < left || x > right
+         || y < (int32_t)draw_area_top  || y > (int32_t)draw_area_bottom;
+ }
+ 
+@@ -4945,6 +4972,7 @@
+     }
+     int32_t left, right;
+     draw_area_host_x_bounds(&left, &right);
++    krr_ws_bounds(&minx, &maxx);
+     return maxx < left || minx > right
+         || maxy < (int32_t)draw_area_top  || miny > (int32_t)draw_area_bottom;
+ }
+@@ -4953,7 +4981,9 @@
+     if (w <= 0 || h <= 0) return 1;
+     int32_t left, right;
+     draw_area_host_x_bounds(&left, &right);
+-    return (x + w - 1) < left
++    int32_t x1 = x + w - 1;
++    krr_ws_bounds(&x, &x1);
++    return x1 < left
+         || x > right
+         || (y + h - 1) < (int32_t)draw_area_top
+         || y > (int32_t)draw_area_bottom;
+@@ -6785,6 +6815,20 @@
+ 
+ /* The first prepass record of `resolved`, as the linear scan found it. */
+ static const WsUiPrepassNode *ws_ui_prepass_find_node(uint32_t resolved) {
++    /* The DMA walk visits the nodes in the order the prepass recorded them
++     * and asks for each one twice (header, then payload), so the record at or
++     * just after the last answer is almost always the one. A completed
++     * prepass holds each address once (a repeat would be a cycle, which runs
++     * into the node cap and discards the record), so a hit here is the same
++     * record the search below finds. Sorting the index each frame and two
++     * searches per node were ~5% of the Switch's emulation thread. */
++    static uint32_t hint;
++    for (uint32_t i = hint; i < hint + 2u && i < ws_ui_prepass_node_count; i++) {
++        if (ws_ui_prepass_nodes[i].addr == resolved) {
++            hint = i;
++            return &ws_ui_prepass_nodes[i];
++        }
++    }
+     if (ws_ui_prepass_order_gen != ws_ui_prepass_gen ||
+         ws_ui_prepass_order_count != ws_ui_prepass_node_count) {
+         for (uint32_t i = 0; i < ws_ui_prepass_node_count; i++)
+@@ -6801,8 +6845,10 @@
+         else hi = mid;
+     }
+     if (lo < ws_ui_prepass_order_count &&
+-        ws_ui_prepass_nodes[ws_ui_prepass_order[lo]].addr == resolved)
+-        return &ws_ui_prepass_nodes[ws_ui_prepass_order[lo]];
++        ws_ui_prepass_nodes[ws_ui_prepass_order[lo]].addr == resolved) {
++        hint = ws_ui_prepass_order[lo];
++        return &ws_ui_prepass_nodes[hint];
++    }
+     return NULL;
+ }
+ 
+@@ -7192,6 +7238,7 @@
+     }
+ 
+     /* Draw-census: capture every drawing primitive's first vertex + camera. */
++#ifndef KRR_DEKO3D
+     if (opcode >= 0x20 && opcode <= 0x7F) {
+         int32_t cvx, cvy;
+         parse_vertex(gp0_cmd_buf[1], &cvx, &cvy);
+@@ -7199,6 +7246,7 @@
+         ws_note_overhang(opcode);   /* 2D-only-scene classifier world signal */
+         ws_note_backdrop(opcode);   /* ...and its finite-backdrop veto */
+     }
++#endif
+ 
+     /* Categorize for diagnostics */
+     if (opcode <= 0x01) gp0_nop_count++;
+@@ -7212,7 +7260,13 @@
+             gp0_dispatch_command(opcode);
+         ws_shared_ui_copy = -1;
+     } else {
++#ifdef KRR_DEKO3D
++        if (opcode >= 0x20 && opcode <= 0x7F) krr_ws_begin(gp0_cmd_source_addr, draw_offset_x);
++        do gp0_dispatch_command(opcode); while (krr_ws_again());
++        krr_ws_end();
++#else
+         gp0_dispatch_command(opcode);
++#endif
+     }
+ }
+ 
+@@ -7613,6 +7667,29 @@
+  * rasterization / batching / VRAM transfer work on the emu thread — as its
+  * own phase so it is separable from the guest code that issued the write.
+  * Covers both the MMIO store chokepoint and DMA channel-2 feeds. */
++/* DMA into a running CPU->VRAM transfer: whole row runs at once, the same as
++ * feeding the words one by one. Leaves the last word (which commits the
++ * transfer) and every other case to gpu_write_gp0. Returns the words taken. */
++uint32_t gpu_upload_words(const uint8_t *src, uint32_t words) {
++    if (gp0_state != GP0_VRAM_WRITE || check_mask_bit || set_mask_bit || a0_capture_slot >= 0) return 0;
++    if (words >= vram_write_remaining) words = vram_write_remaining ? vram_write_remaining - 1u : 0u;
++    for (uint32_t left = words * 2u; left;) {
++        uint32_t wx = (vram_write_x + vram_write_col) & 1023u, wy = (vram_write_y + vram_write_row) & 511u;
++        uint32_t run = vram_write_w - vram_write_col;
++        if (run > left) run = left;
++        if (run > 1024u - wx) run = 1024u - wx;
++        memcpy(vram + (size_t)wy * 1024u + wx, src, run * 2u);
++        gpu_vram_dirty_mark_row(wy);
++        src += run * 2u;
++        left -= run;
++        vram_write_col += run;
++        if (vram_write_col == vram_write_w) { vram_write_col = 0; vram_write_row++; }
++    }
++    vram_write_remaining -= words;
++    gp0_write_count += words;
++    return words;
++}
++
+ void gpu_write_gp0(uint32_t val) {
+     extern int g_exec_phase;
+     int prev_phase = g_exec_phase;
+@@ -7681,12 +7758,22 @@
+     h_display_x2 = (val >> 12) & 0xFFF;
+ }
+ 
++/* Set by a title that runs a PAL disc in NTSC: its display environments still
++ * carry the PAL vertical offset, which would push the bottom of the picture
++ * past the NTSC active area. The band is moved up to the first active line. */
++int g_gpu_pal_band_to_ntsc = 0;
++
+ static void gp1_v_display_range(uint32_t val) {
+     /* GP1(07h): Vertical display range
+      * bits 0-9: Y1
+      * bits 10-19: Y2 */
+     uint32_t y1 = val & 0x3FF;
+     uint32_t y2 = (val >> 10) & 0x3FF;
++    if (g_gpu_pal_band_to_ntsc && y1 > 0x10u && y2 > y1) {
++        /* libgpu clips the NTSC end line to 0x102: treat that as a full field. */
++        y2 = y2 >= 0x100u ? 0x100u : y2 - (y1 - 0x10u);
++        y1 = 0x10u;
++    }
+     uint32_t h = (y2 > y1) ? (y2 - y1) : 0u;
+     /* MotK intro→crawl retargets the band while staying in depth24. Stale
+      * trailing RGB from the prior movie would flash for a frame or two —
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -5847,9 +5847,30 @@
+     return s_present_gamma;
+ }
+ 
++/* Title view mode for 4:3 content on a wider output (pure 2D titles, which
++ * have no picture beyond the 4:3 frame to reveal):
++ *   0 = 4:3 with black bars (default), 1 = fill the whole output,
++ *   2 = 4:3 with the bars lit by a blurred, dimmed copy of the picture. */
++static int s_title_view = 0;
++
++void gl_renderer_set_title_view(int mode) {
++    GL_RT_SYNC("set_title_view");
++    if (mode < 0 || mode > 2) mode = 0;
++    if (mode == s_title_view) return;
++    s_title_view = mode;
++    for (int i = 0; i < PRES_ROWS; i++) s_present_dirty[i] = ~0ull;
++    s_last_present_path = -1;
++    s_force_present_remaining = 3;
++    hold_invalidate();
++}
++
+ /* Letterbox: largest num:den rect centered in the drawable. */
+ static void letterbox_rect_aspect(int ww, int wh, int num, int den,
+                                   int *x, int *y, int *w, int *h) {
++    if (s_title_view == 1 && num * 3 == den * 4 && ww * 3 > wh * 4) {
++        *x = 0; *y = 0; *w = ww; *h = wh;
++        return;
++    }
+     int dw = ww, dh = (ww * den) / num;
+     if (dh > wh) { dh = wh; dw = (wh * num) / den; }
+     *x = (ww - dw) / 2;
+@@ -10136,6 +10157,62 @@
+     return (float)units * (float)as / (float)scale;
+ }
+ 
++/* Title view 2: shrink the displayed picture in three filtered steps and draw
++ * it, dimmed, behind the 4:3 frame. Coordinates are target pixels. */
++static void present_ambient(GLuint src_fbo, int x, int y, int w, int h,
++                            int ww, int wh, int lx, int lw) {
++    static const int dim[3][2] = { { 320, 240 }, { 80, 60 }, { 20, 15 } };
++    static GLuint fbo[3], tex[3], prog;
++    static GLint u_tex, u_rect;
++    if (s_title_view != 2 || (lx <= 0 && lw >= ww) || w < 1 || h < 1) return;
++    if (!prog) {
++        prog = build_program(PRESENT_VS,
++            "#version 330\n"
++            "in vec2 v_uv; out vec4 frag; uniform sampler2D u_tex;\n"
++            "void main(){ vec2 t = vec2(0.05, 0.0667); vec3 c = vec3(0.0);\n"
++            "  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++)\n"
++            "    c += texture(u_tex, v_uv + t * vec2(i, j)).rgb;\n"
++            "  frag = vec4(c * (0.45 / 9.0), 1.0); }\n");
++        if (!prog) { s_title_view = 0; return; }
++        u_tex = p_glGetUniformLocation(prog, "u_tex");
++        u_rect = p_glGetUniformLocation(prog, "u_uv_rect");
++        p_glGenFramebuffers(3, fbo);
++        glGenTextures(3, tex);
++        for (int i = 0; i < 3; i++) {
++            glBindTexture(GL_TEXTURE_2D, tex[i]);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, dim[i][0], dim[i][1], 0,
++                         GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++            p_glBindFramebuffer(PSXGL_FRAMEBUFFER, fbo[i]);
++            p_glFramebufferTexture2D(PSXGL_FRAMEBUFFER, PSXGL_COLOR_ATTACHMENT0,
++                                     GL_TEXTURE_2D, tex[i], 0);
++        }
++    }
++    glDisable(GL_SCISSOR_TEST);
++    glDisable(GL_BLEND);
++    for (int i = 0; i < 3; i++) {
++        p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, i ? fbo[i - 1] : src_fbo);
++        p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, fbo[i]);
++        if (i) { x = 0; y = 0; w = dim[i - 1][0]; h = dim[i - 1][1]; }
++        p_glBlitFramebuffer(x, y, x + w, y + h, 0, 0, dim[i][0], dim[i][1],
++                            GL_COLOR_BUFFER_BIT, GL_LINEAR);
++    }
++    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
++    glViewport(0, 0, ww, wh);
++    p_glActiveTexture(PSXGL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, tex[2]);
++    p_glUseProgram(prog);
++    p_glUniform1i(u_tex, 0);
++    p_glUniform4f(u_rect, 0.0f, 0.125f, 1.0f, 0.875f);
++    p_glBindVertexArray(s_present_vao);
++    glDrawArrays(GL_TRIANGLES, 0, 3);
++    p_glBindVertexArray(0);
++    p_glUseProgram(0);
++}
++
+ static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
+                               int force_4_3) {
+     /* The crop a pass applies (transaction_begin), taken on the emulation
+@@ -10224,6 +10301,8 @@
+         s_last_dx = disp_x; s_last_dy = disp_y; s_last_dw = w; s_last_dh = h;
+         return;
+     }
++    present_ambient(src_fbo, src_x * src_scale, disp_y * src_scale,
++                    w * src_scale, h * src_scale, ww, wh, lx, lw);
+     present_bezel(ww, wh, lx, ly, lw, lh);
+     {
+         /* The hr surface may be allocated above the level it renders at
+--- a/runtime/src/gpu_render.c
++++ b/runtime/src/gpu_render.c
+@@ -69,6 +69,9 @@
+ static GrBackend               g_effective = GR_BACKEND_SOFTWARE;
+ static int g_hd_offset_x, g_hd_offset_y;
+ static uint32_t g_hd_texture_window;
++/* Set by a renderer with its own HD textures (krr_hd.c): VRAM notes go to it. */
++extern int gr_hd_hook_active __attribute__((weak));
++static int hd_notes_on(void) { return gpu_hd_textures_active() || (&gr_hd_hook_active && gr_hd_hook_active); }
+ static int g_hd_semi, g_hd_perspective;
+ static void hd_observe_triangle(int x0,int y0,int u0,int v0,int x1,int y1,int u1,int v1,
+     int x2,int y2,int u2,int v2,uint16_t cx,uint16_t cy,uint16_t tp) {
+@@ -89,7 +92,7 @@
+ /* A backend that replays commands on another thread (the GL render thread)
+  * owns its VRAM copy there, so residency changes travel with its commands. */
+ static void hd_note(int op, int x, int y, int w, int h, const uint16_t *words) {
+-    if (!gpu_hd_textures_active()) return;
++    if (!hd_notes_on()) return;
+     if (g_b->hd_texture_note) { g_b->hd_texture_note(op, x, y, w, h, 0, 0); return; }
+     if (op == GR_HD_NOTE_TRACK_UPLOAD) gpu_hd_textures_track_upload(x, y, w, h, words);
+     else if (op == GR_HD_NOTE_BEGIN_UPLOAD) gpu_hd_textures_begin_upload(x, y, w, h);
+@@ -101,7 +104,7 @@
+  * draw must resolve its source before the destination invalidates it. */
+ static void hd_invalidate_draw(int x0, int y0, int x1, int y1) {
+     int ax0, ay0, ax1, ay1;
+-    if (!gpu_hd_textures_active()) return;
++    if (!hd_notes_on()) return;
+     g_b->get_draw_area(&ax0, &ay0, &ax1, &ay1);
+     x0 += g_hd_offset_x; x1 += g_hd_offset_x;
+     y0 += g_hd_offset_y; y1 += g_hd_offset_y;
+@@ -135,7 +138,7 @@
+         if (vk) {
+             g_b = vk;
+             g_effective = GR_BACKEND_VULKAN;
+-            fprintf(stdout, "psxrecomp: renderer = vulkan (%s)\n", vk->name);
++            fprintf(stdout, "psxrecomp: renderer = %s (hardware)\n", vk->name);
+             return;
+         }
+         fprintf(stdout, "psxrecomp: renderer = vulkan requested but unavailable "
+@@ -186,7 +189,7 @@
+ }
+ void gr_fill_rect(int x, int y, int w, int h, uint16_t c)  { g_b->fill_rect(x, y, w, h, c); hd_note(GR_HD_NOTE_INVALIDATE, x, y, w, h, NULL); }
+ void gr_copy_rect(int sx, int sy, int dx, int dy, int w, int h) {
+-    if (!gpu_hd_textures_active()) { g_b->copy_rect(sx, sy, dx, dy, w, h); return; }
++    if (!hd_notes_on()) { g_b->copy_rect(sx, sy, dx, dy, w, h); return; }
+     if (g_b->hd_texture_note) {
+         /* Pre/post copy observations against the backend's own VRAM. */
+         g_b->hd_texture_note(GR_HD_NOTE_BEGIN_COPY, dx, dy, w, h, sx, sy);
+--- a/runtime/src/gpu_sw_renderer.c
++++ b/runtime/src/gpu_sw_renderer.c
+@@ -661,12 +661,21 @@
+     }
+ }
+ 
++extern uint32_t krr_vram_epoch;   /* gpu.c */
++
+ void sw_fill_rect(int x, int y, int w, int h, uint16_t color) {
++    krr_vram_epoch++;
+     /* Fill rect ignores draw area, mask bits, and semi-transparency.
+      * It writes directly to VRAM with coordinates wrapping. */
+     int x0 = x & (VRAM_WIDTH - 1);
+     int y0 = y & (VRAM_HEIGHT - 1);
+ 
++    if (w > 0 && h > 0 && x0 + w <= VRAM_WIDTH && y0 + h <= VRAM_HEIGHT) {
++        /* A screen clear every frame: one row, then copies of it. */
++        uint16_t *first = &g_vram[y0 * VRAM_WIDTH + x0];
++        for (int col = 0; col < w; col++) first[col] = color;
++        for (int row = 1; row < h; row++) memcpy(first + row * VRAM_WIDTH, first, (size_t)w * sizeof *first);
++    } else
+     for (int row = 0; row < h; row++) {
+         int py = (y0 + row) & (VRAM_HEIGHT - 1);
+         for (int col = 0; col < w; col++) {
+@@ -684,6 +693,7 @@
+ /* ------------------------------------------------------------------ */
+ 
+ void sw_copy_rect(int src_x, int src_y, int dst_x, int dst_y, int w, int h) {
++    krr_vram_epoch++;
+     uint16_t row_buf[VRAM_WIDTH];
+ 
+     /* Hi-res scratch: one native row's worth of source super-rows. */
+--- a/runtime/src/gpu_vk_renderer.c
++++ b/runtime/src/gpu_vk_renderer.c
+@@ -32,7 +32,9 @@
+ #include <stdlib.h>
+ #include <math.h>
+ 
+-#if !defined(PSX_HAVE_VULKAN)
++#if defined(KRR_DEKO3D)
++/* The Switch: switch/deko3d/gpu_dk_renderer.c supplies these entry points. */
++#elif !defined(PSX_HAVE_VULKAN)
+ /* Vulkan SDK headers/glslc were not found at configure time: compile an inert
+  * backend so the runtime still builds and simply falls back to software. */
+ int  vk_renderer_init_context(struct SDL_Window *win) { (void)win; return 0; }
+--- a/runtime/src/gte.cpp
++++ b/runtime/src/gte.cpp
+@@ -200,6 +200,9 @@
+ // games' post-projection screen-bounds culls (which read SXY back from us)
+ // stay aligned with the visible frame.
+ // ---------------------------------------------------------------------------
++#ifdef KRR_DEKO3D
++#include "krr_ws.h"      /* per-primitive 16:9 correction, done in the renderer */
++#endif
+ static int32_t s_ws_xnum = 1, s_ws_xden = 1;
+ extern "C" int gpu_ws_present_native_43(void);  /* gpu.c — suppress on 4:3 frames */
+ extern "C" void psx_ws_note_gte_project(int nverts);  /* gpu.c — gte_game_mode stamp */
+@@ -1225,6 +1228,9 @@
+     int64_t sx = sx16 >> 16;
+     int64_t sy = sy16 >> 16;
+     gte->push_sxy(sx, sy);
++#ifdef KRR_DEKO3D
++    krr_ws_sxy((uint32_t)gte->SXY[2]);
++#endif
+     if (!s_gte_replay_sandbox) {
+         /* Bound the 16.16 transport so an extreme projection cannot wrap an
+          * int32 and masquerade as a valid on-screen shadow. */
+@@ -2597,7 +2603,7 @@
+ 
+ extern "C" void gte_write_data(CPUState* cpu, uint8_t reg, uint32_t val) {
+     if (reg >= 32) return;
+-    gte_cpu_canonicalize_backing(cpu);
++    /* backing is already canonical: every write and command keeps it so */
+     switch (reg) {
+         case 7: case 16: case 17: case 18: case 19:
+             cpu->gte_data[reg] = val & 0xFFFFu;
+@@ -2663,7 +2669,7 @@
+ 
+ extern "C" void gte_write_ctrl(CPUState* cpu, uint8_t reg, uint32_t val) {
+     if (reg >= 32) return;
+-    gte_cpu_canonicalize_backing(cpu);
++    /* backing is already canonical: every write and command keeps it so */
+     switch (reg) {
+         case 4: case 12: case 20: case 26: case 27: case 29: case 30:
+             cpu->gte_ctrl[reg] = gte_sign_extend_16(val);
+@@ -2680,7 +2686,7 @@
+ }
+ 
+ extern "C" void gte_canonicalize_cpu_state(CPUState* cpu) {
+-    gte_cpu_canonicalize_backing(cpu);
++    /* backing is already canonical: every write and command keeps it so */
+     /* ctrl[31] is emulator state, not a guest CTC2 write. Preserve the
+      * command-computed summary bit 31 exactly. */
+     /* Raw restore replaced RAM and SXY0..2. Drop every host-only provenance
+--- a/runtime/src/interrupts.c
++++ b/runtime/src/interrupts.c
+@@ -734,7 +734,7 @@
+  * detected nested, we record it here, let the outgoing thread resume
+  * transparently, and honor it at the next outermost block-leader boundary (top
+  * of psx_check_interrupts) where the thread can be re-saved cleanly. */
+-static int      s_defer_switch_pending = 0;
++int             s_defer_switch_pending = 0;
+ static uint32_t s_defer_switch_target  = 0;  /* TCB PCB[0] should name after the switch */
+ static uint32_t s_defer_switch_from    = 0;  /* the interrupted thread to re-save cleanly */
+ 
+@@ -2221,6 +2221,36 @@
+  * here gives the mmx6 baseline interrupt behavior — sufficient to build+run the
+  * current generated code on the good baseline for instrumented comparison. */
+ void psx_check_interrupts_at(CPUState* cpu, uint32_t resume_pc) {
++#if !defined(PSX_COSIM)
++    /* Compiled-edge fast path: the same two no-delivery returns
++     * psx_check_interrupts takes first (sticky I_STAT with IEc/IM2 clear, and
++     * nothing pending), checked in the same order after the same batch flush,
++     * without entering that function's frame. Generated code calls this at
++     * every branch edge, and on a slow host (Switch A57) the full entry was
++     * ~10% of the emulation thread. Idle skip, netplay, exceptions, deferred
++     * thread switches and the periodic maintenance tick take the full path. */
++    extern int psx_netplay_active(void);
++    if (!g_psx_guest_time_frozen && !in_exception && !s_defer_switch_pending &&
++        g_idle_skip_enabled == 0 && ((s_fast_maintenance + 1u) & 0x3FFFu) != 0u &&
++        !psx_netplay_active()) {
++        psx_cyc_batch_flush();
++        const uint32_t sr = cpu->cop0[COP0_SR];
++        int no_delivery;
++        if ((i_stat & i_mask) != 0)
++            no_delivery = !(sr & 0x01u) || !(sr & (1u << 10));
++        else
++            no_delivery = (cpu->cop0[COP0_CAUSE] & sr & 0x0300u) == 0;
++        if (no_delivery) {
++            extern int g_ls_suppress_record;
++            s_irq_path_entry++;
++            if ((i_stat & i_mask) != 0) s_irq_path_fast_sr++;
++            else s_irq_path_fast_none++;
++            ++s_fast_maintenance;
++            if (g_ls_suppress_record > 0) g_ls_suppress_record--;
++            return;
++        }
++    }
++#endif
+     uint32_t prev = s_compiled_interrupt_resume_pc;
+     s_compiled_interrupt_resume_pc = resume_pc;
+     psx_check_interrupts(cpu); /* flushes load-charge batch on entry */
+--- a/runtime/src/iso_reader.cpp
++++ b/runtime/src/iso_reader.cpp
+@@ -684,6 +684,23 @@
+     }
+     const uint32_t local_lba = span->file_sector + (lba - span->disc_start);
+ 
++    if (local_lba - seg->ra_first < seg->ra_count) {
++        std::memcpy(buffer, seg->ra_buf.data() +
++                    (size_t)(local_lba - seg->ra_first) * RAW_SECTOR_SIZE,
++                    RAW_SECTOR_SIZE);
++        return true;
++    }
++
++    /* Disc data is immutable, so reading ahead changes only host cost. Reads
++     * are sequential while streaming; a seek elsewhere just refills. */
++    constexpr uint32_t kReadAheadSectors = 32;
++    uint32_t want = kReadAheadSectors;
++    if (local_lba < seg->sector_count && seg->sector_count - local_lba < want)
++        want = seg->sector_count - local_lba;
++    if (want == 0) want = 1;
++    seg->ra_buf.resize((size_t)kReadAheadSectors * RAW_SECTOR_SIZE);
++    seg->ra_count = 0;
++
+     seg->file.clear();
+     std::streampos offset = static_cast<std::streampos>(local_lba) * RAW_SECTOR_SIZE;
+     seg->file.seekg(offset, std::ios::beg);
+@@ -692,11 +709,16 @@
+         return false;
+     }
+ 
+-    seg->file.read(reinterpret_cast<char*>(buffer), RAW_SECTOR_SIZE);
++    seg->file.read(reinterpret_cast<char*>(seg->ra_buf.data()),
++                   (std::streamsize)want * RAW_SECTOR_SIZE);
+     std::streamsize bytes_read = seg->file.gcount();
+-    bool success = (bytes_read == RAW_SECTOR_SIZE);
+     seg->file.clear();
+-    return success;
++    if (bytes_read < (std::streamsize)RAW_SECTOR_SIZE)
++        return false;
++    seg->ra_first = local_lba;
++    seg->ra_count = (uint32_t)(bytes_read / RAW_SECTOR_SIZE);
++    std::memcpy(buffer, seg->ra_buf.data(), RAW_SECTOR_SIZE);
++    return true;
+ }
+ 
+ bool ISOReader::IsOpen() const {
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -63,10 +63,16 @@
+ #include "gpu_render.h"
+ #include "gpu_gl_renderer.h"
+ #include "render_pass.h"
++#ifdef KRR_DEKO3D
++#include "krr_menu.h"
++#endif
+ /* Declarations only: STB_IMAGE_IMPLEMENTATION lives in psx_window_icon.cpp. */
+ #define STBI_NO_STDIO
+ #include "../third_party/stb_image.h"
+ #include "gpu_vk_renderer.h"
++#ifdef KRR_DEKO3D
++#include "krr_dk.h"      /* renderer 2 is deko3d on the Switch */
++#endif
+ #include "frame_pacing.h"
+ #include "latency_ring.h"
+ #include "sio.h"
+@@ -207,7 +213,9 @@
+ #else
+ #include <arpa/inet.h>
+ #include <fcntl.h>
+-#include <ifaddrs.h>
++#ifndef __SWITCH__
++#include <ifaddrs.h>   /* no getifaddrs on Horizon (Switch) */
++#endif
+ #include <netdb.h>
+ #include <net/if.h>
+ #include <netinet/in.h>
+@@ -471,6 +479,13 @@
+ /* ARGB8888 staging buffer. The 576-row maximum preserves the full interlaced
+  * PAL active canvas; wide frames can require more than the canonical width. */
+ static uint32_t*     sdl_pixel_buf = nullptr;
++/* Optional title hook: 1 = pad present (*word active low), 0 = empty seat,
++ * -1 = use the runtime's own device routing. */
++extern "C" int krr_pad_read(int slot, uint16_t* word) __attribute__((weak));
++/* Optional title hook: the motors of this port, when they change. */
++extern "C" void krr_rumble(int slot, uint8_t small_motor, uint8_t large_motor) __attribute__((weak));
++static void (*const psx_title_rumble)(int, uint8_t, uint8_t) = krr_rumble;
++static int (*const psx_title_pad_read)(int, uint16_t*) = krr_pad_read;
+ static size_t        sdl_pixel_buf_capacity = 0;
+ static int           sdl_texture_width = 0;
+ static int           sdl_texture_height = 0;
+@@ -1412,6 +1427,9 @@
+               "settings.toml supersampling for an older runtime is the software ceiling");
+ 
+ static int video_scale_ceiling(void) {
++#ifdef KRR_DEKO3D
++    if (g_video_renderer == 2) return DK_MAX_SCALE;
++#endif
+     return g_video_renderer == 1 ? GL_MAX_INTERNAL_SCALE : SW_MAX_INTERNAL_SCALE;
+ }
+ 
+@@ -2867,6 +2885,9 @@
+ }
+ 
+ static void sdl_drc_callback(void* /*user*/, Uint8* stream, int len) {
++#ifdef KRR_DEKO3D
++    if (krr_menu_music(reinterpret_cast<int16_t*>(stream), len / 4, g_audio_host_rate)) return;
++#endif
+     if (!s_drc_ready) { std::memset(stream, 0, (size_t)len); return; }
+     int frames = len / (int)(2 * sizeof(int16_t)); /* stereo S16 */
+     rab_pull(&s_drc, reinterpret_cast<int16_t*>(stream), frames);
+@@ -4699,6 +4720,12 @@
+     last_real = real;
+ }
+ 
++#ifdef PSX_HAS_OVERLAY_DISPATCH
++extern "C" void psx_overlay_static_get_stats(uint64_t *, uint64_t *,
++                                             uint64_t *, uint64_t *);
++extern "C" uint32_t g_overlay_code_epoch;
++#endif
++
+ static void runtime_perf_diag_tick() {
+     static bool have_last = false;
+     static RuntimePerfSnapshot last;
+@@ -4786,6 +4813,23 @@
+         current.capture_triggers - last.capture_triggers,
+         current.capture_overlays - last.capture_overlays,
+         (unsigned long long)current.capture_last_dispatch_delta);
++#ifdef PSX_HAS_OVERLAY_DISPATCH
++    {
++        /* Static overlay dispatch rate and how often watched code pages
++         * change (each change invalidates the dispatcher's memo). */
++        static uint64_t last_hits = 0, last_checks = 0;
++        static uint32_t last_epoch = 0;
++        uint64_t checks = 0, hits = 0;
++        psx_overlay_static_get_stats(&checks, &hits, nullptr, nullptr);
++        std::fprintf(stdout,
++            "psxrecomp: overlay static dispatch=%.0f/s checks=%.0f/s code_epoch=+%u\n",
++            (double)(hits - last_hits) / dt, (double)(checks - last_checks) / dt,
++            g_overlay_code_epoch - last_epoch);
++        last_hits = hits;
++        last_checks = checks;
++        last_epoch = g_overlay_code_epoch;
++    }
++#endif
+     std::fflush(stdout);
+     last = current;
+     last_spu = audio.tap_frames[AUDIO_TAP_SPU_OUT];
+@@ -5566,6 +5610,12 @@
+         uint8_t small = 0, large = 0;
+         sio_get_pad_rumble(s, &small, &large);
+         psx_host_rumble_merge(&g_mod_rumble[s], g_rumble_vblank, &small, &large);
++        if (psx_title_rumble && s < 2) {
++            psx_title_rumble(s, small, large);
++#ifdef __SWITCH__
++            continue;            /* SDL would only know the first controller */
++#endif
++        }
+         if (!p.handle) {
+             if (trace && (!p.rumble_known || p.rumble_small != small ||
+                           p.rumble_large != large))
+@@ -6448,6 +6498,20 @@
+     out->analog = 0;
+     out->connected = 0;
+ 
++    /* Title-owned controllers (one Joy-Con per multitap seat on the Switch). */
++    if (psx_title_pad_read) {
++        uint16_t w = 0xFFFFu;
++        const int present = psx_title_pad_read(s, &w);
++        if (present >= 0) {
++            sio_set_pad_connected(s, present);
++            if (!present) return 0;
++            if (!guarded) out->buttons = w;
++            out->analog = SIO_PAD_DIGITAL;
++            out->connected = 1;
++            return 1;
++        }
++    }
++
+     if (s == 0) {
+         uint16_t host_word;
+         uint8_t host_st[4], host_lt, host_rt;
+@@ -8187,6 +8251,12 @@
+ }
+ 
+ static void rewind_pause_present(void) {
++#ifdef KRR_DEKO3D
++    if (g_vk_active && krr_menu_ingame_open()) {
++        if (!krr_menu_ingame_frame()) psx_host_pause_pop();
++        return;
++    }
++#endif
+     psx_rewind_present_tick((uint32_t)SDL_GetTicks());
+ #ifndef PSX_SDL_NO_RENDER
+     if (g_gl_active) {
+@@ -9490,7 +9560,17 @@
+                  * sync_cpu (FBO readback clobbers RGB888). Batch per-scanline
+                  * (see gpu_depth24_present_row) instead of a per-pixel call
+                  * chain — this loop was the FMV present-side cost. */
+-                depth24_stage_scanout(&di, sdl_pixel_buf, present_w);
++                /* A movie frame stays up for several VBlanks: unpack it once. */
++                {
++                    extern uint32_t krr_vram_epoch;
++                    static uint32_t s_epoch;
++                    static GpuDisplayInfo s_di;
++                    static uint32_t s_w;
++                    if (s_epoch != krr_vram_epoch || s_w != present_w || std::memcmp(&s_di, &di, sizeof di)) {
++                        depth24_stage_scanout(&di, sdl_pixel_buf, present_w);
++                        s_epoch = krr_vram_epoch; s_w = present_w; s_di = di;
++                    }
++                }
+                 vk_renderer_present_cpu(sdl_pixel_buf, (int)present_w,
+                                         (int)present_h,
+                                         0 /* nearest */, fmv_frame ? 1 : 0);
+@@ -14838,6 +14918,9 @@
+                 push(ip, label);
+             }
+         }
++#elif defined(__SWITCH__)
++        /* Horizon has no getifaddrs: no LAN addresses to list. */
++        (void)push;
+ #else
+         struct ifaddrs* ifa = nullptr;
+         if (getifaddrs(&ifa) != 0 || !ifa) return;
+@@ -17114,7 +17197,8 @@
+             const char* r = argv[++i];
+             if      (std::strcmp(r, "software") == 0) cli_renderer = 0;
+             else if (std::strcmp(r, "opengl")   == 0) cli_renderer = 1;
+-            else if (std::strcmp(r, "vulkan")   == 0) cli_renderer = 2;
++            else if (std::strcmp(r, "vulkan")   == 0 ||
++                     std::strcmp(r, "deko3d")   == 0) cli_renderer = 2;
+         } else if (std::strcmp(argv[i], "--window-title") == 0 && i + 1 < argc) {
+             cli_window_title = argv[++i];
+         } else if (std::strcmp(argv[i], "--netplay-query") == 0 && i + 1 < argc) {
+@@ -19798,7 +19882,9 @@
+                              "retained textures; select the OpenGL renderer\n");
+         return 1;
+     }
+-#ifndef PSX_HAVE_VULKAN
++#ifdef KRR_DEKO3D
++    if (g_video_renderer == 2 && !krr_dk_allowed()) g_video_renderer = 1;
++#elif !defined(PSX_HAVE_VULKAN)
+     /* Vulkan was not compiled in (PSX_ENABLE_VULKAN=OFF or no SDK found).
+      * Refuse a vulkan request from ANY source (config / CLI / launcher seed)
+      * and fall back to OpenGL, so the window is never created with
+@@ -19906,8 +19992,7 @@
+          * and clamps there to the driver's texture limits and a memory budget
+          * (gl_scale_limits.h), so only its compile-time bound applies here.
+          * Software keeps a CPU mirror of 1 MiB*S^2 and Vulkan accepts 1..4. */
+-        const int ceiling = (g_video_renderer == 1) ? GL_MAX_INTERNAL_SCALE
+-                                                    : SW_MAX_INTERNAL_SCALE;
++        const int ceiling = video_scale_ceiling();
+         if (g_video_scale > ceiling) {
+             std::fprintf(stdout, "psxrecomp: supersampling %dx clamped to %dx "
+                          "(%s maximum)\n", g_video_scale, ceiling,
+@@ -20455,7 +20540,11 @@
+         if (g_video_hidpi_window)
+             win_flags |= PSX_SDL_WINDOW_HIGH_DENSITY;
+     }
++#ifndef KRR_DEKO3D
+     if (g_video_renderer == 2) win_flags |= SDL_WINDOW_VULKAN;
++#elif defined(KRR_DEKO3D_SHIM)
++    if (g_video_renderer == 2) win_flags |= SDL_WINDOW_OPENGL;   /* tests/dk_shim */
++#endif
+     if (g_hidden_window) {
+         win_flags &= ~(Uint32)SDL_WINDOW_SHOWN;
+         win_flags |= SDL_WINDOW_HIDDEN;
+@@ -20623,11 +20712,25 @@
+     if (g_video_renderer == 2) {
+         vk_renderer_set_present_mode(present_effective_swap_interval());
+         g_vk_active = (vk_renderer_init_context(sdl_window) != 0);
++#ifdef KRR_DEKO3D
++        if (!g_vk_active) {
++            /* This window has no EGL surface, so nothing else can draw to it. */
++            krr_dk_failed();
++            std::fprintf(stderr, "[deko3d] could not start; start the game again to use OpenGL\n");
++            std::exit(1);
++        }
++#endif
+         if (!g_vk_active) gr_set_backend(GR_BACKEND_SOFTWARE);
+         if (!netplay_cpu_auth_gpu())
+             g_video_scale = gr_scale();
+     }
+-    latency_ring_set_backend(g_vk_active ? "vulkan" : g_gl_active ? "opengl" : "software");
++    latency_ring_set_backend(g_vk_active ?
++#ifdef KRR_DEKO3D
++        "deko3d"
++#else
++        "vulkan"
++#endif
++         : g_gl_active ? "opengl" : "software");
+     latency_ring_set_present_mode(present_effective_swap_interval());
+     /* Title bar shows the clean game title (set at window creation); the active
+      * renderer is reported via the debug server / config, not appended here. */
+@@ -21024,6 +21127,32 @@
+     /* Solo rollback resim self-check (PSX_RB_SELFCHECK=1, offline only). */
+     psx_selfcheck_init(&cpu, memory_get_bios_checksum(), game_entry_pc);
+ 
++#ifdef KRR_DEKO3D
++    /* The port's main menu, before the game's first instruction. */
++    if (g_vk_active && !g_headless && !std::getenv("KRR_NO_MENU")) {
++        int chosen = 0;
++        freeze_heartbeat_set_paused(1);
++        while (!chosen) {
++            SDL_Event ev;
++            while (SDL_PollEvent(&ev)) {
++                if (ev.type == SDL_QUIT) chosen = 2;
++                else if (ev.type == SDL_CONTROLLERDEVICEADDED) refresh_player_devices();
++            }
++            if (!chosen) chosen = krr_menu_boot_frame();
++            starvation_watchdog_heartbeat();
++            SDL_Delay(2);
++        }
++        freeze_heartbeat_set_paused(0);
++        if (chosen == 2) {
++            vk_renderer_shutdown();
++            shutdown_runtime();
++            std::exit(0);
++        }
++        present_session_reset();
++        g_audio_cycle_resync = 1;
++    }
++#endif
++
+     /* Execute. */
+     std::fprintf(stdout, "psxrecomp runtime: executing from PC=0x%08X\n", cpu.pc);
+ 
+--- a/runtime/src/memory.c
++++ b/runtime/src/memory.c
+@@ -184,6 +184,9 @@
+ /* Expose RAM pointer for oracle comparison (find_first_divergence). */
+ uint8_t *memory_get_ram_ptr(void) { return ram; }
+ uint8_t *memory_get_scratchpad_ptr(void) { return scratchpad; }
++uint8_t *const krr_scratchpad = scratchpad;   /* generated code, krr_fast.h */
++uint32_t krr_edge_pc = 0;            /* last branch edge taken without a check */
++uint64_t krr_edge_stores = 0;
+ 
+ /* Side-effect-FREE aligned word peek for the debug/observability path ONLY:
+  * main RAM (every KUSEG/KSEG0/KSEG1 mirror), scratchpad and BIOS ROM. Never
+@@ -241,6 +244,9 @@
+ #define DIRTY_RAM_LIVE_BITMAP_WORDS \
+     (((RAM_LIVE >> DIRTY_RAM_PAGE_SHIFT) + 31u) / 32u)
+ static uint32_t dirty_ram_bitmap[DIRTY_RAM_BITMAP_WORDS];
++/* Moves whenever a page of the bitmaps that guard the compiled game text may
++ * change from clean to flagged (krr_text_clean results are cached by it). */
++uint32_t krr_text_epoch = 1;
+ 
+ /* Monotonic generation for RAM-resident CODE changes (kernel install-stub
+  * writes + DMA/EXE loads that mark executable ranges). Consumers that cache
+@@ -257,7 +263,7 @@
+      * writes land here on every guest store, and bumping per write would
+      * invalidate the per-PC site caches continuously. Overlay (re)loads always
+      * bump via dirty_ram_mark_executable_range. */
+-    if (!(dirty_ram_bitmap[page >> 5] & bit)) g_dirty_ram_code_gen++;
++    if (!(dirty_ram_bitmap[page >> 5] & bit)) { g_dirty_ram_code_gen++; krr_text_epoch++; }
+     dirty_ram_bitmap[page >> 5] |= bit;
+ }
+ 
+@@ -563,6 +569,7 @@
+     text_ref_image = (uint8_t *)bytes;  /* runtime-owned mutable heap buffer */
+     text_ref_lo = phys_lo;
+     text_ref_hi = phys_lo + len;
++    krr_text_epoch++;
+     memset(text_modified_bitmap, 0, sizeof(text_modified_bitmap));
+     memset(text_diverged_bitmap, 0, sizeof(text_diverged_bitmap));
+     g_text_native_blocked = 0;
+@@ -585,6 +592,7 @@
+                        (uint8_t)(val >> 16), (uint8_t)(val >> 24) };
+     if (memcmp(ref, buf, (size_t)size) != 0) {
+         uint32_t page = phys >> DIRTY_RAM_PAGE_SHIFT;
++        if (!(text_modified_bitmap[page >> 5] & (1u << (page & 31u)))) krr_text_epoch++;
+         text_modified_bitmap[page >> 5] |= (1u << (page & 31u));
+     }
+ }
+@@ -643,6 +651,21 @@
+  * clipped-away region, executing stale static code (CMR2 overlay
+  * corruption, second locus 0x80016B34). A genuinely patched prologue now
+  * blocks the whole entry to the interpreter — correct, merely slower. */
++/* 1 when every page of these ranges still holds the compiled image, with no
++ * byte compare; valid until krr_text_epoch moves. */
++int krr_text_clean(const uint32_t *lo_len_pairs, uint32_t count)
++{
++    if (!text_ref_image || dirty_ram_force_interp()) return 0;
++    for (uint32_t i = 0; i < count; i++) {
++        uint32_t phys = lo_len_pairs[i * 2u] & 0x1FFFFFFFu, len = lo_len_pairs[i * 2u + 1u];
++        if (len == 0 || phys < text_ref_lo || phys >= text_ref_hi || len > text_ref_hi - phys) return 0;
++        for (uint32_t p = phys >> DIRTY_RAM_PAGE_SHIFT; p <= (phys + len - 1u) >> DIRTY_RAM_PAGE_SHIFT; p++)
++            if ((text_modified_bitmap[p >> 5] & (1u << (p & 31u))) || dirty_ram_is_dirty(p << DIRTY_RAM_PAGE_SHIFT))
++                return 0;
++    }
++    return count != 0;
++}
++
+ int dirty_ram_text_native_ok_ranges_from(const uint32_t *lo_len_pairs,
+                                          uint32_t count,
+                                          uint32_t exec_pc) {
+@@ -768,6 +791,7 @@
+     uint32_t first_page = phys >> DIRTY_RAM_PAGE_SHIFT;
+     uint32_t last_page = end >> DIRTY_RAM_PAGE_SHIFT;
+     for (uint32_t page = first_page; page <= last_page; page++) {
++        krr_text_epoch++;
+         dirty_ram_bitmap[page >> 5] |= (1u << (page & 31u));
+     }
+     g_dirty_ram_code_gen++;
+@@ -842,6 +866,7 @@
+ void dirty_ram_set_bitmap_words(const uint32_t* words, uint32_t count) {
+     memset(dirty_ram_bitmap, 0, sizeof(dirty_ram_bitmap));
+     if (count > DIRTY_RAM_LIVE_BITMAP_WORDS) count = DIRTY_RAM_LIVE_BITMAP_WORDS;
++    krr_text_epoch++;
+     for (uint32_t i = 0; i < count; i++)
+         dirty_ram_bitmap[i] = words[i];
+     /* Bitmap replace bypasses clean→dirty transitions; bump so interpreter
+@@ -866,13 +891,21 @@
+ static uint32_t overlay_watch_bitmap[DIRTY_RAM_BITMAP_WORDS];
+ static uint32_t overlay_page_gen[DIRTY_RAM_PAGE_COUNT];
+ 
++/* Advances whenever any overlay_page_gen entry changes (or all are reset).
++ * Unchanged epoch = no watched page changed, so a validation result taken at
++ * that epoch still holds: the static dispatcher memoizes on it (generated
++ * psx_overlay_static_find_variant) to skip the per-range gen_sum walk. */
++uint32_t g_overlay_code_epoch = 1;
++
+ void dirty_ram_reset_for_boot(void) {
+     memset(dirty_ram_bitmap, 0, sizeof(dirty_ram_bitmap));
++    krr_text_epoch++;
+     memset(text_modified_bitmap, 0, sizeof(text_modified_bitmap));
+     memset(text_diverged_bitmap, 0, sizeof(text_diverged_bitmap));
+     g_text_diverged_pages = 0;
+     memset(overlay_watch_bitmap, 0, sizeof(overlay_watch_bitmap));
+     memset(overlay_page_gen, 0, sizeof(overlay_page_gen));
++    g_overlay_code_epoch++;
+     memset(g_dirty_ram_exec_page_bitmap, 0, sizeof(g_dirty_ram_exec_page_bitmap));
+     memset(g_dirty_ram_exec_pc_bitmap, 0, sizeof(g_dirty_ram_exec_pc_bitmap));
+     dirty_ram_dispatch_evidence_clear(0u, DIRTY_RAM_EXEC_BITMAP_WORDS);
+@@ -936,6 +969,7 @@
+      * and the writes happened in the process that produced it. One pass
+      * over the reference range (at most 2 MB, once per restore) puts every
+      * mismatching page back under the exact compare. */
++    krr_text_epoch++;
+     memset(text_modified_bitmap, 0, sizeof(text_modified_bitmap));
+     memset(text_diverged_bitmap, 0, sizeof(text_diverged_bitmap));
+     g_text_diverged_pages = 0;
+@@ -958,6 +992,7 @@
+ void overlay_watch_invalidate_after_ram_restore(void) {
+     for (uint32_t pg = 0; pg < DIRTY_RAM_PAGE_COUNT; pg++)
+         overlay_page_gen[pg]++;
++    g_overlay_code_epoch++;
+     extern void overlay_loader_note_code_write(void);
+     extern void overlay_loader_resync_validation_after_restore(void);
+     overlay_loader_note_code_write();
+@@ -983,6 +1018,7 @@
+     }
+     if ((overlay_watch_bitmap[pg >> 5] >> (pg & 31u)) & 1u) {
+         overlay_page_gen[pg]++;
++        g_overlay_code_epoch++;
+         /* Also invalidate generation-aware negative overlay lookups: bytes in
+          * a manifested code page may now match a previously absent variant.
+          * Keep this separate from g_dirty_ram_code_gen: interpreter widescreen
+--- a/runtime/src/overlay_posix.c
++++ b/runtime/src/overlay_posix.c
+@@ -47,7 +47,9 @@
+     return 1;
+ }
+ 
+-#ifndef _WIN32
++/* Horizon (Switch) has no dlopen: overlays are linked statically there, so it
++ * shares the no-cache stubs below. */
++#if !defined(_WIN32) && !defined(__SWITCH__)
+ 
+ #include <dirent.h>
+ #include <dlfcn.h>
+--- a/runtime/src/psx_fiber.c
++++ b/runtime/src/psx_fiber.c
+@@ -1,5 +1,5 @@
+ /*
+- * psx_fiber.c — Win32-Fiber / POSIX-ucontext backends for psx_fiber.h.
++ * psx_fiber.c — Win32-Fiber / Switch-AArch64 / POSIX-ucontext backends for psx_fiber.h.
+  */
+ #include "psx_fiber.h"
+ 
+@@ -34,6 +34,127 @@
+ void psx_fiber_switch(psx_fiber_t target) { SwitchToFiber((LPVOID)target); }
+ void psx_fiber_destroy(psx_fiber_t fiber) { if (fiber) DeleteFiber((LPVOID)fiber); }
+ 
++#elif defined(__SWITCH__)
++/* Horizon (libnx + newlib) has no ucontext. A minimal AArch64 context
++ * switch: save the AAPCS64 callee-saved state (x19-x28, fp, lr, sp, d8-d15)
++ * of the running fiber and load the target's. Cooperative and
++ * single-threaded, like the ucontext backend. */
++#include <stdlib.h>
++#include <stdint.h>
++
++enum { PSX_FIBER_REGS = 21 };   /* x19..x30 (12), sp (1), d8..d15 (8) */
++
++typedef struct psx_fiber_impl {
++    uint64_t        regs[PSX_FIBER_REGS];
++    void*           stack;    /* NULL for the thread-fiber */
++    psx_fiber_entry entry;
++    void*           arg;
++} psx_fiber_impl;
++
++void psx_fiber_swap_a64(uint64_t* save, const uint64_t* load);
++void psx_fiber_start_a64(void);
++
++__asm__(
++    ".text\n"
++    ".balign 16\n"
++    ".global psx_fiber_swap_a64\n"
++    ".type psx_fiber_swap_a64, %function\n"
++    "psx_fiber_swap_a64:\n"
++    "    stp x19, x20, [x0, #0]\n"
++    "    stp x21, x22, [x0, #16]\n"
++    "    stp x23, x24, [x0, #32]\n"
++    "    stp x25, x26, [x0, #48]\n"
++    "    stp x27, x28, [x0, #64]\n"
++    "    stp x29, x30, [x0, #80]\n"
++    "    mov x9, sp\n"
++    "    str x9, [x0, #96]\n"
++    "    stp d8, d9, [x0, #104]\n"
++    "    stp d10, d11, [x0, #120]\n"
++    "    stp d12, d13, [x0, #136]\n"
++    "    stp d14, d15, [x0, #152]\n"
++    "    ldp x19, x20, [x1, #0]\n"
++    "    ldp x21, x22, [x1, #16]\n"
++    "    ldp x23, x24, [x1, #32]\n"
++    "    ldp x25, x26, [x1, #48]\n"
++    "    ldp x27, x28, [x1, #64]\n"
++    "    ldp x29, x30, [x1, #80]\n"
++    "    ldr x9, [x1, #96]\n"
++    "    mov sp, x9\n"
++    "    ldp d8, d9, [x1, #104]\n"
++    "    ldp d10, d11, [x1, #120]\n"
++    "    ldp d12, d13, [x1, #136]\n"
++    "    ldp d14, d15, [x1, #152]\n"
++    "    ret\n"
++    ".size psx_fiber_swap_a64, .-psx_fiber_swap_a64\n"
++    /* First entry of a new fiber: psx_fiber_create puts the fiber pointer in
++     * x19 and this stub in lr, so the first swap "returns" here. */
++    ".balign 16\n"
++    ".global psx_fiber_start_a64\n"
++    ".type psx_fiber_start_a64, %function\n"
++    "psx_fiber_start_a64:\n"
++    "    mov x0, x19\n"
++    "    bl psx_fiber_run_a64\n"
++    "    brk #0\n"
++    ".size psx_fiber_start_a64, .-psx_fiber_start_a64\n");
++
++/* Cooperative + single-threaded, so a plain static tracks who's running. */
++static psx_fiber_impl* s_current = NULL;
++
++void psx_fiber_run_a64(psx_fiber_impl* f)
++{
++    f->entry(f->arg);
++    /* The BIOS thread entry never returns normally (it switches back to its
++     * scheduler target, or trap_crashes). Reaching here is a bug. */
++    abort();
++}
++
++psx_fiber_t psx_fiber_convert_thread(void)
++{
++    if (!s_current) {
++        psx_fiber_impl* f = (psx_fiber_impl*)calloc(1, sizeof(*f));
++        f->stack = NULL;       /* runs on the real thread stack */
++        s_current = f;
++    }
++    return (psx_fiber_t)s_current;
++}
++
++psx_fiber_t psx_fiber_current(void) { return (psx_fiber_t)s_current; }
++
++psx_fiber_t psx_fiber_create(size_t stack_size, psx_fiber_entry entry, void* arg)
++{
++    if (stack_size < 64u * 1024u) stack_size = 64u * 1024u;
++    psx_fiber_impl* f = (psx_fiber_impl*)calloc(1, sizeof(*f));
++    if (!f) return NULL;
++    f->stack = malloc(stack_size);
++    if (!f->stack) { free(f); return NULL; }
++    f->entry = entry;
++    f->arg   = arg;
++    uintptr_t top = ((uintptr_t)f->stack + stack_size) & ~(uintptr_t)15u;
++    f->regs[0]  = (uint64_t)(uintptr_t)f;                    /* x19 */
++    f->regs[10] = 0;                                         /* x29 */
++    f->regs[11] = (uint64_t)(uintptr_t)psx_fiber_start_a64;  /* x30 */
++    f->regs[12] = (uint64_t)top;                             /* sp  */
++    return (psx_fiber_t)f;
++}
++
++void psx_fiber_switch(psx_fiber_t target)
++{
++    psx_fiber_impl* to   = (psx_fiber_impl*)target;
++    psx_fiber_impl* from = s_current;
++    if (!to || to == from) return;
++    s_current = to;
++    psx_fiber_swap_a64(from->regs, to->regs);
++    /* Resumed: s_current was set back to `from` by whoever switched here. */
++}
++
++void psx_fiber_destroy(psx_fiber_t fiber)
++{
++    psx_fiber_impl* f = (psx_fiber_impl*)fiber;
++    if (!f) return;
++    free(f->stack);
++    free(f);
++}
++
+ #else /* POSIX: ucontext */
+ 
+ #ifndef _XOPEN_SOURCE
+--- a/runtime/src/sio.c
++++ b/runtime/src/sio.c
+@@ -1637,6 +1637,16 @@
+                         pad_rumble_small[rs] = tx_byte;
+                     else if (motor == 0x01)
+                         pad_rumble_large[rs] = tx_byte;
++                    else if (map_index < 2 && pad_analog[rs] != SIO_PAD_JOGCON &&
++                             pad_rumble_map[rs][0] == 0xFF && pad_rumble_map[rs][1] == 0xFF) {
++                        /* The first rumble pad's protocol (SCPH-1150), which a
++                         * DualShock without a motor map still answers: 01xxxxxxb
++                         * then xxxxxxx1b turns the small motor. */
++                        static uint8_t legacy_first[PSX_MAX_PLAYERS];
++                        if (map_index == 0) legacy_first[rs] = tx_byte;
++                        else pad_rumble_small[rs] =
++                            (legacy_first[rs] & 0xC0u) == 0x40u && (tx_byte & 1u) ? 0xFFu : 0u;
++                    }
+                 }
+                 /* 0x4D uses the same six wire positions. pad_response[] was
+                  * populated with the old values before the transaction, so
+--- a/recompiler/src/config_loader.cpp
++++ b/recompiler/src/config_loader.cpp
+@@ -818,9 +818,9 @@
+             const auto mode = toml::find<std::string>(video, "renderer");
+             if (mode == "software")     rt.video_renderer = 0;
+             else if (mode == "opengl")  rt.video_renderer = 1;
+-            else if (mode == "vulkan")  rt.video_renderer = 2;
++            else if (mode == "vulkan" || mode == "deko3d") rt.video_renderer = 2;
+             else throw std::runtime_error(fmt::format(
+-                "[video] renderer must be \"software\", \"opengl\" or \"vulkan\": {}", mode));
++                "[video] renderer must be \"software\", \"opengl\", \"vulkan\" or \"deko3d\": {}", mode));
+         }
+         if (video.contains("offer_vulkan")) {
+             rt.video_offer_vulkan = toml::find<bool>(video, "offer_vulkan");
+--- a/tools/compile_overlays.py
++++ b/tools/compile_overlays.py
+@@ -3053,6 +3053,23 @@
+         '/* Entry index of the last successful find (single-threaded dispatch). */',
+         'static uint32_t psx_ov_found_entry = 0;',
+         '',
++        '/* Find memo: the variant each recent address resolved to, valid while',
++        ' * g_overlay_code_epoch (memory.c) is unchanged, i.e. while no watched',
++        ' * code page was written. A validated variant\'s pages are watched (the',
++        ' * gate arms them), so at an unchanged epoch the gate would accept it',
++        ' * again and the walk would return it first (it is the memo occupant).',
++        ' * The probe, entry and variant tables span megabytes; a hit here is one',
++        ' * small-table load instead of a chain of cache misses. */',
++        '#define PSX_OV_FIND_MEMO_SIZE 4096u',
++        'typedef struct {',
++        '    uint32_t addr;',
++        '    uint32_t epoch;',
++        '    uint32_t entry;',
++        '    const PsxOvVariant *v;',
++        '} PsxOvFindMemo;',
++        'static PsxOvFindMemo psx_ov_find_memo[PSX_OV_FIND_MEMO_SIZE];',
++        'extern uint32_t g_overlay_code_epoch;',
++        '',
+         'static const PsxOvVariant *psx_overlay_static_find_variant(uint32_t addr) {',
+     ] + segment_gate + [
+         '        psx_ov_static_address_misses++;',
+@@ -3091,6 +3108,11 @@
+         return '\n'.join(lines)
+ 
+     lines += [
++        '    PsxOvFindMemo *fm = &psx_ov_find_memo[(key >> 2) & (PSX_OV_FIND_MEMO_SIZE - 1u)];',
++        '    if (fm->addr == key && fm->epoch == g_overlay_code_epoch) {',
++        '        psx_ov_found_entry = fm->entry;',
++        '        return fm->v;',
++        '    }',
+         '    uint32_t slot = psx_ov_hash_slot(key);',
+         '    for (;;) {',
+         '        uint32_t slot_addr = psx_ov_hash_addr[slot];',
+@@ -3121,6 +3143,10 @@
+         '            if (psx_overlay_static_code_matches(v->ranges, v->count,',
+         '                                               v->crc)) {',
+         '                psx_ov_found_entry = ei;',
++        '                fm->addr = key;',
++        '                fm->epoch = g_overlay_code_epoch;',
++        '                fm->entry = ei;',
++        '                fm->v = v;',
+         '                return v;',
+         '            }',
+         '            psx_ov_static_variant_misses++;',
+@@ -3133,6 +3159,10 @@
+         '                                               v->crc)) {',
+         '                psx_ov_last_hit[ei] = (uint16_t)i;',
+         '                psx_ov_found_entry = ei;',
++        '                fm->addr = key;',
++        '                fm->epoch = g_overlay_code_epoch;',
++        '                fm->entry = ei;',
++        '                fm->v = v;',
+         '                return v;',
+         '            }',
+         '            psx_ov_static_variant_misses++;',

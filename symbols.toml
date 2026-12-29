@@ -1,0 +1,8 @@
+# Kamen Rider Ryuki (SLPS-03495): peta simbol. Lihat psxrecomp/docs/SYMBOLS.md.
+
+[[func]]
+pc = 0x80044E8C
+name = "BootEntry"
+emit = false
+status = "confirmed"
+note = "entry PC dari header PS-X EXE"

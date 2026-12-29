@@ -1,0 +1,84 @@
+# Kamen Rider Ryuki (Jepang), SLPS-03495.
+
+[game]
+name = "KamenRiderRyuki"
+id = "SLPS-03495"
+players = 2
+exe = "disc/SLPS_034.95"
+disc = "disc/Kamen Rider Ryuuki (Japan).cue"
+load_address = "0x80010000"
+entry_pc = "0x80044E8C"
+text_size = "0x00065000"
+stack_base = "0x801FFFF0"
+
+# Digest track data 01.
+[prepare_disc]
+out_dir = "disc"
+bin_name = "Kamen Rider Ryuuki (Japan).bin"
+cue_name = "Kamen Rider Ryuuki (Japan).cue"
+boot_exe = "SLPS_034.95"
+known_sizes = [169943760]
+known_md5 = [
+  "6e26cd02c80aeacf1b270619cf90c6ba",
+]
+known_sha1 = [
+  "0c062df9be0bc9147027cbac4fce27347546db03",
+]
+known_crc32 = [
+  "97cc32b2",
+]
+
+[recompiler]
+seeds = "seeds/ghidra_funcs.txt"
+out_dir = "generated"
+strict = true
+
+[runtime]
+window_title = "Kamen Rider Ryuki"
+memcard_dir = "saves"
+overlay_cache = true
+idle_skip = true
+# Loop tunggu VSync PsyQ (v_wait 0x80045F80). Penghitung di 0x10(sp) hanya
+# dipakai uji batas waktu "== -1" (0x80045FC0); jalan keluar lain di 0x80046000
+# membaca hitungan VSync di 0x8006C730. Sudah diaudit dari kode mesinnya.
+idle_skip_store_counters = true
+idle_skip_store_counter_sites = ["0x80045FA8", "0x80045FF0"]
+
+[video]
+renderer = "deko3d"
+offer_vulkan = true
+aspect_ratio = "4:3"          # pelebar bawaan framework mati; 16:9 dikerjakan src/krr_ws.c
+depth24_trailing_margin = 0   # video 320 kolom penuh
+internal_resolution = "1080p"
+dynamic_resolution = false
+render_thread = true
+frame_generation = false
+
+[controller]
+default_mode = "digital"
+p1_device = "auto"
+
+[netplay]
+require_cue = true
+required_tracks = 1
+required_disc_fp = "74f37f97f2c7e0d41499fd684ed609709cd65cae48ec8ae73941b554ab3b3a59"
+
+# 16:9: penggambar arena, lantai, dan model membuang poligon yang semua titiknya di
+# kiri 0 atau di kanan 320. Batasnya digeser krr_ws (psx_ws_x_margin, 56 piksel)
+# supaya tepi layar lebar terisi. Perampingannya sendiri ada di src/krr_ws.c.
+[widescreen.cull]
+slti_sites = [
+  "0x80019E44", "0x80019E58", "0x80019E6C", "0x8001A13C", "0x8001A150", "0x8001A164", "0x8001A178",
+  "0x8001A46C", "0x8001A480", "0x8001A494", "0x8001A7A8", "0x8001A7BC", "0x8001A7D0", "0x8001A7E4",
+  "0x8002D688", "0x8002D69C", "0x8002D6B0", "0x8002D6C4", "0x80032B68", "0x80032B7C", "0x80032B90",
+  "0x80032BA4", "0x80037C4C", "0x80037C60", "0x80037C74", "0x80037C88",
+  "0x800351D4", "0x800351E8", "0x800356B4",
+]
+bgez_sites = [
+  "0x80019E14", "0x80019E24", "0x8001A0FC", "0x8001A10C", "0x8001A11C", "0x8001A43C", "0x8001A44C",
+  "0x8001A768", "0x8001A778", "0x8001A788", "0x80032B28", "0x80032B38", "0x80032B48",
+  "0x80037C0C", "0x80037C1C", "0x80037C2C",
+]
+bltz_sites = ["0x80019E34", "0x8001A12C", "0x8001A45C", "0x8001A798", "0x80032B58", "0x80037C3C", "0x800356B0"]
+# 8002D678 menguji x << 16, dan 80035214 memakai blez: cukup jangan dibuang di sisi kiri.
+branch_keep_sites = ["0x8002D678", "0x80035214"]

@@ -1,0 +1,70 @@
+{
+  "schema": "psxrecomp AOT methods v1",
+  "game_id": "SLPS-03495",
+  "disc_hashes": {
+    "sha256": "6cb90136f947627933d9ec515154cccf5858d3fcf7e1953791b5c788ce07c411"
+  },
+  "static_output": "generated/overlays_static.c",
+  "images": [
+    {
+      "method": "fixed_address_extents",
+      "extents": [
+        {
+          "file": "RUDATA.BIN",
+          "address": "0x2f6800",
+          "size": "0x2000",
+          "load_addr": "0x80088000",
+          "sha256": "c277c024234095ca33c6dfd64325a6dd3ce8bab27cd6e943ad084f8a017678c6",
+          "entries": [],
+          "allow_missing": true
+        },
+        {
+          "file": "RUDATA.BIN",
+          "address": "0x2f9800",
+          "size": "0x2800",
+          "load_addr": "0x80088000",
+          "sha256": "cce01f92dd9eb1822dc4c93ebaea4e4f106c0e79fdd4ec23f70be25d30cedd6f",
+          "entries": [],
+          "allow_missing": true
+        },
+        {
+          "file": "RUDATA.BIN",
+          "address": "0x2fc000",
+          "size": "0x5800",
+          "load_addr": "0x80088000",
+          "sha256": "1d3526aa618644119dbc4d53b9d9080e597b4d79be74597323161fece33b9a3d",
+          "entries": [],
+          "allow_missing": true
+        },
+        {
+          "file": "RUDATA.BIN",
+          "address": "0x301800",
+          "size": "0x6000",
+          "load_addr": "0x80088000",
+          "sha256": "584c5d414c500efe366a11109337c54319e29c0eeb2974d551c0f06943389655",
+          "entries": [],
+          "allow_missing": true
+        },
+        {
+          "file": "RUDATA.BIN",
+          "address": "0x308000",
+          "size": "0x3800",
+          "load_addr": "0x80088000",
+          "sha256": "0071c361fe1704317f1585d6b6953b3f19a201ad0accc9b490121babae68dce3",
+          "entries": [],
+          "allow_missing": true
+        },
+        {
+          "file": "RUDATA.BIN",
+          "address": "0x30c000",
+          "size": "0x2000",
+          "load_addr": "0x80088000",
+          "sha256": "3bbe47a074f1c89cd84758e6f7a46329cd1288e78ee8ae97a7becfbe68c8fd3d",
+          "entries": [],
+          "allow_missing": true
+        }
+      ]
+    }
+  ],
+  "expected_records": 6
+}

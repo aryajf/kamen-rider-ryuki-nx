@@ -1,0 +1,50 @@
+# Disc dan BIOS: tidak boleh masuk repo
+*.bin
+*.cue
+*.iso
+*.img
+*.chd
+/disc/
+/bios/
+
+# Tekstur HD: pembuatnya melarang unggah ulang, termasuk hasil konversinya
+/TEXTURES_HD/
+/textures/
+*.ktx
+*.pak
+*.dds
+
+# Kode hasil terjemahan dari disc, dan semua hasil build yang memuatnya
+/generated/
+/.cache/
+/build*/
+/output/
+*.nro
+*.elf
+*.nacp
+*.nso
+*.nsp
+*.o
+*.a
+
+# Framework pihak ketiga: di-clone ulang lalu dipatch (lihat README)
+/psxrecomp/
+
+# Rahasia
+github.txt
+*.token
+.env
+
+# Data main dan uji
+saves/
+*.mcd
+*.pst
+log.txt
+log-previous.txt
+/testing_logs/
+overlay_captures.json*
+
+__pycache__/
+.DS_Store
+Thumbs.db
+desktop.ini
