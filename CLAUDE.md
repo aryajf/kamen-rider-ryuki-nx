@@ -62,6 +62,8 @@ Alamat, idle-skip, multitap, dan hook 60 Hz di sana khusus Bishi. Jangan disalin
   tersimpan di `0x80193218` (0 = ON). Kekuatannya dari `krr_ui_vibration()`
 - Resolusi dinamis (`scale_auto`, `scale_predict` di `gpu_dk_renderer.c`) memakai waktu GPU terukur, turun paling
   rendah ke 2x. Keluaran tetap 1080p. Simulasi di PC: `DKSHIM_GPU5`, `DKSHIM_VSYNC`, `DKSHIM_SLOW`
+- Sidik jari SHA-256 disc disimpan di `disc/*.bin.sha256` (`sha256_file` di `mod_runtime.cpp`). Tanpa itu seluruh disc
+  dibaca setiap start sebelum menu muncul
 - Dokumentasi framework: `psxrecomp/docs/`, terutama `HD_TEXTURE_PACKS.md`, `WIDESCREEN.md`, `AOT_OVERLAY_PLAN.md`,
   `FRAME_RATE.md`
 
